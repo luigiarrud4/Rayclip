@@ -4327,7 +4327,7 @@ agora = false -> avisando a interface`.
   atributo): nesse caso o caminho é o plano B legado, que já é aplicado no
   `apply_backdrop` quando o `hr` falha.
 
-### 8.84 Links com capa em vídeo viram mídia tocável (v0.1.67)
+### 8.84 Links com capa em vídeo viram mídia tocável (v0.1.68)
 
 **Sintoma.** Link de página de GIF (Klipy/Tenor/Giphy) cuja capa é o loop
 mp4/webm (`LinkMeta.cover_video`, §8.43) aparecia como imagem estática

@@ -513,7 +513,7 @@ copiou, então se o gerenciador não publicar o marcador o conteúdo entra no
 histórico dele. A decisão fica nossa, de propósito, e o interruptor "Also capture
 passwords & protected content" desliga o filtro quando você quiser.
 
-### Novidades da v0.1.67 — Links com capa em vídeo viram mídia tocável
+### Novidades da v0.1.68 — Links com capa em vídeo viram mídia tocável
 
 - Link de página de GIF cuja capa é o loop mp4/webm (Klipy, Tenor, Giphy) agora
   **toca no painel de detalhes** como um vídeo de verdade: controles, mudo por
