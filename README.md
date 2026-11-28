@@ -513,6 +513,16 @@ copiou, então se o gerenciador não publicar o marcador o conteúdo entra no
 histórico dele. A decisão fica nossa, de propósito, e o interruptor "Also capture
 passwords & protected content" desliga o filtro quando você quiser.
 
+### Novidades da v0.1.66 — Mica e transparência sem estados presos
+
+- Trocar de **tema** com o translúcido ligado agora vira o modo do vidro do DWM
+  (claro ↔ escuro) — antes ficava no modo antigo até reiniciar.
+- O plano B de máquinas sem `DWMWA_SYSTEMBACKDROP_TYPE` usa véu **da cor do tema**.
+- O vigia trata **qualquer** backdrop que não seja acrílico como perdido (Mica
+  incluído; medido: voltou em 14 s / 31 s).
+- Ligar/desligar os **efeitos de transparência do Windows** com o app rodando
+  atualiza a interface na hora (vigia detecta e avisa; medido: 23 s / ~30 s).
+
 ### Novidades da v0.1.65 — Ctrl+F não abre mais a barra de localizar
 
 - `Ctrl+F` abria a barra de localizar do **próprio WebView2** (a caixinha escura

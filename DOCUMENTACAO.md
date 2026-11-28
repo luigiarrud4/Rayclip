@@ -8,11 +8,11 @@ dele é usado; só o resultado visual e funcional foi reproduzido.
 
 - Pasta do projeto: `C:\Users\Lugia\Projects\rayclip`
 - Stack: **Tauri v2 (Rust) + React + TypeScript + WebView2**
-- Versão atual: **0.1.65**
+- Versão atual: **0.1.66**
 - Binário: `src-tauri/target/release/rayclip.exe` (SHA256
-  `1763cd3b8acce4296e64c36bff008bda7959d38647c5589a3c5bcaaba3033751`)
-- Instalador: `src-tauri/target/release/bundle/nsis/Rayclip_0.1.65_x64-setup.exe`
-  (3.836.548 B) · instala em `C:\Program Files\Rayclip` com UAC
+  `67f1814074b8661fb67781c327d48b02d50f165307bbc5db922be2df8a2c522b`)
+- Instalador: `src-tauri/target/release/bundle/nsis/Rayclip_0.1.66_x64-setup.exe`
+  (3.834.255 B) · instala em `C:\Program Files\Rayclip` com UAC
 
 Este documento explica **o que o app faz, como é feito por dentro e como cada
 problema difícil foi resolvido** (com a medição usada para provar).
@@ -4280,3 +4280,49 @@ o usuário rodava) o aviso era só o `title` do botão.
 As v0.1.61–0.1.64 continuam sem o asset do exe (os binários daquelas builds não
 existem mais); quem estiver nelas atualiza direto para a `latest` (0.1.65), que é
 o único destino que o updater consulta.
+
+### 8.83 Correção completa do Mica e da transparência (v0.1.66)
+
+Pedido: *"corrija todos os problemas envolvendo o mica e a transparencia"*. Quatro
+defeitos reais, os quatro medidos:
+
+#### 1. Trocar de tema com o translúcido ligado não mudava o vidro
+
+`apply_settings` só reaplicava o backdrop quando **`translucent`** mudava. Trocar
+o tema deixava o acrílico no modo antigo (claro com vidro escuro — o mesmo
+"texto ilegível" da §8.79 por outro caminho). Agora a condição é
+`translucent mudou || theme mudou`. Medido: `dark → light → dark` alterna
+`DWMWA_USE_IMMERSIVE_DARK_MODE` **1 → 0 → 1** com o backdrop sempre 3.
+
+#### 2. O plano B (acrílico legado) tinha véu escuro fixo
+
+Em Windows sem `DWMWA_SYSTEMBACKDROP_TYPE`, o fallback `set_acrylic` usava o véu
+`0x55_0C_0A_0A` (escuro) em qualquer tema. Agora o véu acompanha o tema
+(`0x55_FB_F9_F8` no claro, formato ABGR).
+
+#### 3. O vigia só consertava o backdrop `1`
+
+Agora **qualquer** valor que não seja acrílico conta como perdido — `1` (nenhum)
+e `2` (Mica, que amostra o papel de parede em vez do que está atrás da janela).
+`-1` (consulta sem resposta, Windows sem o atributo) é ignorado: lá o plano B
+legado é quem cobre. Medido: sabotagem para **2** voltou em **14 s**, para **1**
+em **31 s**, com `vigia: vidro perdido -> reaplicando o acrilico` no log.
+
+#### 4. Efeitos de transparência do Windows ligando/desligando por fora
+
+O `osTransparency` da interface ficava preso ao valor do **arranque**: desligar os
+efeitos com o app rodando não mudava nada até reiniciar. O vigia agora compara o
+valor do sistema a cada 30 s e, quando muda, emite `system:transparency` +
+`settings:changed`; a interface atualiza `data-translucency` na hora. Medido:
+desligar por fora → interface em `off` em **23 s** (luminância 51,8 → 19,6);
+ligar de volta → `on` (~30 s). Log: `vigia: efeitos de transparencia do Windows
+agora = false -> avisando a interface`.
+
+#### Não é defeito, registrado para não virar um
+
+- **Mica (`DWMSBT_MAINWINDOW`) não é usado de propósito**: amostra o papel de
+  parede, não o que está atrás da janela — para um painel flutuante o certo é o
+  acrílico (`DWMSBT_TRANSIENTWINDOW`), que é o que está em uso desde a §8.63.
+- O vigia **não** reaplica o vidro quando a consulta devolve `-1` (sem o
+  atributo): nesse caso o caminho é o plano B legado, que já é aplicado no
+  `apply_backdrop` quando o `hr` falha.

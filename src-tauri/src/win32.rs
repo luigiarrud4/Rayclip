@@ -410,7 +410,11 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
         // ele é só o plano B de máquina antiga, nunca o caminho normal.
         if hr != 0 {
             if kind > 1 {
-                set_acrylic(hwnd, 0x55_0C_0A_0A);
+                // O véu acompanha o tema (ABGR): escuro `0C 0A 0A` no tema
+                // escuro, claro `FB F9 F8` no claro — senão o plano B repete o
+                // defeito do §8.79 (página clara embaixo de véu escuro).
+                let tint = if escuro { 0x55_0C_0A_0A_u32 } else { 0x55_FB_F9_F8_u32 };
+                set_acrylic(hwnd, tint);
             } else {
                 set_acrylic_none(hwnd);
             }

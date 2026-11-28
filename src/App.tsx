@@ -241,6 +241,13 @@ export default function App() {
       listen<UpdateInfo>("update:available", (e) => setRelease(e.payload)),
       // Configurações mudaram (tema, cor, preview no hover…)
       listen("settings:changed", () => void api.getSettings().then(setCfg)),
+      // O usuário ligou/desligou os efeitos de transparência do Windows com o
+      // app rodando: o vigia detecta e avisa. Sem isto o `data-translucency`
+      // ficava preso ao valor do arranque até reiniciar o app.
+      listen<{ enabled: boolean }>("system:transparency", (e) => {
+        setOsTransparency(e.payload.enabled);
+        void api.getSettings().then(setCfg);
+      }),
     ];
     focusSearch();
     return () => {

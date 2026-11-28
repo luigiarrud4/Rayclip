@@ -202,7 +202,13 @@ fn apply_settings(
             warnings.push(format!("startup: {e}"));
         }
     }
-    if mudou!(|a: &settings::Settings, b: &settings::Settings| a.translucent != b.translucent) {
+    // O **tema** também manda no vidro: o modo escuro/claro do acrílico do DWM
+    // acompanha o tema (§8.79). Sem isto, trocar de tema com o translúcido ligado
+    // deixava o vidro no modo antigo — tema claro com vidro escuro, o mesmo
+    // "texto ilegível" que o usuário já viu.
+    if mudou!(|a: &settings::Settings, b: &settings::Settings| {
+        a.translucent != b.translucent || a.theme != b.theme
+    }) {
         if let Some(win) = app.get_webview_window("main") {
             if let Ok(h) = win.hwnd() {
                 win32::apply_backdrop(
@@ -2993,7 +2999,13 @@ fn show_window(app: &AppHandle) {
 /// quando estão errados** — e cada correção fica no log com o nome do que voltou.
 fn vigia_estado(app: AppHandle) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
+        // Estado do sistema visto no arranque do vigia: se o usuário ligar ou
+        // desligar os **efeitos de transparência do Windows** com o app rodando,
+        // a interface precisa saber — o `data-translucency` do CSS depende disso
+        // e antes ficava preso ao valor do arranque até reiniciar.
+        let mut transparenciavista = sysinteg::windows_transparency();
+        loop {
         std::thread::sleep(Duration::from_secs(30));
         // 1) Atalhos globais.
         let guardados = ATALHOS_ATIVOS
@@ -3016,6 +3028,20 @@ fn vigia_estado(app: AppHandle) {
                 log(&format!("vigia: atalhos reaplicados ({avisos:?})"));
             }
         }
+        // 3) Efeitos de transparência do Windows mudaram por fora?
+        let agora_trans = sysinteg::windows_transparency();
+        if agora_trans != transparenciavista {
+            transparenciavista = agora_trans;
+            log(&format!(
+                "vigia: efeitos de transparencia do Windows agora = {agora_trans} -> avisando a interface"
+            ));
+            let _ = app.emit(
+                "system:transparency",
+                serde_json::json!({ "enabled": agora_trans }),
+            );
+            let _ = app.emit("settings:changed", ());
+        }
+
         // 2) Vidro do DWM.
         let quer_vidro = app
             .try_state::<AppState>()
@@ -3026,8 +3052,13 @@ fn vigia_estado(app: AppHandle) {
             if let Some(win) = app.get_webview_window("main") {
                 if let Ok(h) = win.hwnd() {
                     // Consulta barata; a escrita (33 ms medidos) só quando o
-                    // DWM de fato largou o vidro.
-                    if win32::backdrop_tipo(h.0 as isize) == 1 {
+                    // DWM de fato largou o vidro. **Qualquer** valor que não
+                    // seja acrílico (3) conta como perdido — 1 (nenhum), 2
+                    // (Mica, que amostra o papel de parede) etc. `-1` é a
+                    // consulta falhando (Windows sem o atributo): aí não há o
+                    // que reaplicar, e o plano B legado já cobre.
+                    let tipo = win32::backdrop_tipo(h.0 as isize);
+                    if tipo != 3 && tipo != -1 {
                         log("vigia: vidro perdido -> reaplicando o acrilico");
                         let escuro = app
                             .try_state::<AppState>()
@@ -3035,10 +3066,13 @@ fn vigia_estado(app: AppHandle) {
                                 st.settings.lock().unwrap_or_else(|e| e.into_inner()).theme != "light"
                             })
                             .unwrap_or(true);
-                        win32::reaplica_vidro(h.0 as isize, escuro);
+                        if agora_trans {
+                            win32::reaplica_vidro(h.0 as isize, escuro);
+                        }
                     }
                 }
             }
+        }
         }
     });
 }
