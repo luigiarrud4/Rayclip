@@ -56,7 +56,10 @@ pub fn matches_filter(e: &Entry, filter: &str) -> bool {
     match filter {
         "text" => e.kind == "text",
         "image" => e.kind == "image",
-        "video" => e.kind == "video",
+        // Link cuja capa é o loop mp4/webm da página de GIF (Klipy, Tenor,
+        // Giphy) **é** vídeo para o filtro: é animado, toca como vídeo e o
+        // usuário o trata como vídeo.
+        "video" => e.kind == "video" || e.link.as_ref().is_some_and(|l| l.cover_video),
         "file" => matches!(
             e.kind.as_str(),
             "file" | "files" | "pdf" | "video" | "audio" | "archive"

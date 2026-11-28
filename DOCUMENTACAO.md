@@ -4326,3 +4326,39 @@ agora = false -> avisando a interface`.
 - O vigia **não** reaplica o vidro quando a consulta devolve `-1` (sem o
   atributo): nesse caso o caminho é o plano B legado, que já é aplicado no
   `apply_backdrop` quando o `hr` falha.
+
+### 8.84 Links com capa em vídeo viram mídia tocável (v0.1.67)
+
+**Sintoma.** Link de página de GIF (Klipy/Tenor/Giphy) cuja capa é o loop
+mp4/webm (`LinkMeta.cover_video`, §8.43) aparecia como imagem estática
+espremida: `.link-cover` corta em `max-height: 168px` com `object-fit: cover`,
+e o menu o tratava como link comum (só "Abrir link"). O filtro "Somente
+vídeos" também não o contava.
+
+**Causa.** O `DetailsPane` só renderizava player para `entry.kind ===
+"video"|"audio"` com arquivo; a capa de link era sempre `<img>` espremida. O
+`matches_filter` em `search.rs` só olhava `e.kind`.
+
+**Correção (3 frentes).**
+1. **Painel de detalhes** (`DetailsPane.tsx`): link com `coverVideo` renderiza
+   `<video class="media-player">` de verdade — controles, mudo por padrão,
+   `loop`, dica "Muted by default" — dentro de `.preview preview-media`, com a
+   **altura natural** do vídeo (teto de 420 px; 576×1024 medidos, sem
+   espremer). O cartão ganha fundo preto (`.link-card-midia`) para o primeiro
+   quadro não piscar branco.
+2. **Filtro** (`search.rs`): `"video" => e.kind == "video" || e.link.cover_video`
+   — é animado, toca como vídeo e o usuário o trata como vídeo. Teste novo no
+   `filtro_por_tipo` (link comum continua fora; **65 testes**).
+3. **Menu e teclado** (`App.tsx`): a ação "Abrir prévia (Space)" aparece para
+   link com capa vídeo e abre o `ImageViewer` **com vídeo** — o componente
+   ganhou a prop `video` (player mudo/loop/controles, `object-fit: contain`,
+   fundo preto) no lugar do `ZoomableImage`. O `src` é o `imagePath` **como
+   está** — ele já é URL (`http://rayclip.localhost/cover/<id>`); passar pelo
+   `fileUrl` reescrevia para `/src/<basename>` e o vídeo não carregava (0×0).
+   O ícone da lista (`EntryList`) para esses links passa a ser o de vídeo
+   (`KindIcon kind="video"`), não o favicon.
+
+**Medido (CDP, build de debug).** Player no painel: 576×1024, altura 420 px,
+tocando, controles, mudo, loop. Visualizador grande: 576×1024 tocando, src
+`rayclip.localhost/cover/…`. Filtro "Somente vídeos": o link aparece na lista.
+`tsc` 0; clippy 0; i18n 0 faltando (318 usos).

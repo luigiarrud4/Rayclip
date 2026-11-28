@@ -347,10 +347,15 @@ function EntryRow({
           <img src={src} alt="" draggable={false} loading="lazy" decoding="async" />
         ) : isColor ? (
           <span className="swatch" style={{ background: color }} />
-        ) : entry.kind === "link" ? (
+        ) : entry.kind === "link" && !entry.link?.coverVideo ? (
           // Favicon do site; sem ele (offline, cache apagado), a inicial do
           // domínio — nunca o clipe genérico.
           <SiteIcon entry={entry} />
+        ) : entry.kind === "link" && entry.link?.coverVideo ? (
+          // Link cuja capa é o loop de vídeo da página de GIF: ícone de
+          // vídeo, porque é como o usuário o trata (e o filtro "Somente
+          // vídeos" já o conta como vídeo).
+          <KindIcon kind="video" />
         ) : (
           <KindIcon kind={entry.kind} />
         )}

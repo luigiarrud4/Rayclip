@@ -513,6 +513,17 @@ copiou, então se o gerenciador não publicar o marcador o conteúdo entra no
 histórico dele. A decisão fica nossa, de propósito, e o interruptor "Also capture
 passwords & protected content" desliga o filtro quando você quiser.
 
+### Novidades da v0.1.67 — Links com capa em vídeo viram mídia tocável
+
+- Link de página de GIF cuja capa é o loop mp4/webm (Klipy, Tenor, Giphy) agora
+  **toca no painel de detalhes** como um vídeo de verdade: controles, mudo por
+  padrão, em repetição e com a **altura natural** — sem o corte de 168 px que
+  espremia a animação.
+- O menu de ações ganha **"Abrir prévia (Espaço)"** para esses links: o
+  visualizador grande abre com o vídeo tocando.
+- O filtro **"Somente vídeos"** conta esses links como vídeo, e o ícone da
+  lista passa a ser o de vídeo.
+
 ### Novidades da v0.1.66 — Mica e transparência sem estados presos
 
 - Trocar de **tema** com o translúcido ligado agora vira o modo do vidro do DWM

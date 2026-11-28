@@ -954,7 +954,23 @@ export default function App() {
       });
     }
 
-    if (selected.kind === "link" && selected.text) {      list.push({
+    // Link cuja capa é o loop de vídeo da página de GIF: tocável pelo menu,
+    // igual às imagens — abre o visualizador grande com o vídeo tocando.
+    if (selected.kind === "link" && selected.link?.coverVideo) {
+      list.push({
+        id: "open-preview",
+        label: t("Open Preview"),
+        icon: <ExpandIcon size={15} />,
+        keys: ["Space"],
+        run: () => {
+          setZoomArmed(false);
+          setViewerEntry(selected);
+          setPanelOpen(false);
+        },
+      });
+    }
+    if (selected.kind === "link" && selected.text) {
+      list.push({
         id: "open-link",
         label: t("Open Link"),
         icon: <ExternalIcon size={15} />,
@@ -1152,8 +1168,8 @@ export default function App() {
       } else if (
         (e.key === " " || e.code === "Space") &&
         !query.trim() &&
-        selected?.kind === "image" &&
-        selected.hasImage
+        ((selected?.kind === "image" && selected.hasImage) ||
+          (selected?.kind === "link" && selected.link?.coverVideo))
       ) {
         // Espaço só abre a prévia quando não há busca digitada — senão ele
         // continua sendo espaço no campo de filtro.
@@ -1360,9 +1376,14 @@ export default function App() {
       )}
       {viewerEntry && (
         <ImageViewer
-          src={mediaUrl("img", viewerEntry.id, viewerEntry.createdAt)}
+          src={
+            viewerEntry.link?.coverVideo
+              ? viewerEntry.link.imagePath || ""
+              : mediaUrl("img", viewerEntry.id, viewerEntry.createdAt)
+          }
           title={viewerEntry.title || viewerEntry.text || t("Image")}
           gif={viewerEntry.gif}
+          video={viewerEntry.link?.coverVideo}
           onClose={() => setViewerEntry(null)}
           t={t}
         />

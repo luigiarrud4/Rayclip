@@ -260,23 +260,30 @@ export function DetailsPane({
       )}
 
       {entry.kind === "link" && (
-        <div className="link-card">
+        <div className={`link-card${entry.link?.coverVideo ? " link-card-midia" : ""}`}>
           {cover && coverOk ? (
             entry.link?.coverVideo ? (
-              // Página de GIF que entrega o loop em mp4/webm: toca mudo e em
-              // repetição — é o que o Discord faz, e um mp4 de 2 MB toca sem o
-              // custo de decodificar 20 MB de GIF.
-              <video
-                className="link-cover"
-                key={cover}
-                src={cover}
-                autoPlay
-                muted
-                loop
-                playsInline
-                aria-hidden
-                onError={() => setCoverOk(false)}
-              />
+              // Página de GIF que entrega o loop em mp4/webm: **player de
+              // verdade**, igual aos vídeos copiados — com controles, mudo por
+              // padrão, em repetição e com a altura natural do vídeo (a classe
+              // `.link-cover` com `max-height: 168px` espremia a animação).
+              // É o que o Discord faz, e um mp4 de 2 MB toca sem o custo de
+              // decodificar 20 MB de GIF.
+              <div className="preview preview-media">
+                <video
+                  className="media-player"
+                  key={cover}
+                  src={cover}
+                  autoPlay
+                  muted
+                  loop
+                  controls
+                  playsInline
+                  controlsList="nodownload"
+                  onError={() => setCoverOk(false)}
+                />
+                <span className="media-hint">{t("Muted by default")}</span>
+              </div>
             ) : (
               <img
                 className="link-cover"

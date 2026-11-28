@@ -179,12 +179,15 @@ export function ImageViewer({
   src,
   title,
   gif,
+  video,
   onClose,
   t,
 }: {
   src: string;
   title: string;
   gif?: boolean;
+  /** A fonte é um vídeo (capa de link animado): toca com controles, mudo. */
+  video?: boolean;
   onClose: () => void;
   t: (s: string) => string;
 }) {
@@ -235,7 +238,20 @@ export function ImageViewer({
           </span>
         </div>
         <div className="viewer-body">
-          <ZoomableImage src={src} onZoom={setZoom} />
+          {video ? (
+            <video
+              className="viewer-video"
+              src={src}
+              autoPlay
+              muted
+              loop
+              controls
+              playsInline
+              controlsList="nodownload"
+            />
+          ) : (
+            <ZoomableImage src={src} onZoom={setZoom} />
+          )}
         </div>
         <div className="viewer-foot">
           <span>{Math.round(zoom * 100)}%</span>
