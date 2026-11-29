@@ -513,6 +513,21 @@ copiou, então se o gerenciador não publicar o marcador o conteúdo entra no
 histórico dele. A decisão fica nossa, de propósito, e o interruptor "Also capture
 passwords & protected content" desliga o filtro quando você quiser.
 
+### Novidades da v0.1.72 — link sem capa não trava mais o app
+
+- Site que **não tem imagem de prévia** (justbeamit, por exemplo) não faz mais o
+  app tentar de novo a cada passada de mouse: a busca por capa roda **uma vez
+  por sessão**, **só com a janela escondida**, e a falha fica registrada.
+- Isso elimina o laço que abria janelas invisíveis do WebView2 no thread da
+  interface — era ele que congelava a janela, a transparência e os atalhos.
+
+### Novidades da v0.1.71 — favicon e capas nunca travam a interface
+
+- O favicon de um site fora do cache é baixado **em segundo plano**; a lista
+  mostra a inicial do domínio e troca sozinha quando o ícone chega.
+- Qualquer rota lenta da mídia interna agora aparece no log
+  (`%TEMP%ayclip.log`), para diagnóstico.
+
 ### Novidades da v0.1.68 — Links com capa em vídeo viram mídia tocável
 
 - Link de página de GIF cuja capa é o loop mp4/webm (Klipy, Tenor, Giphy) agora
