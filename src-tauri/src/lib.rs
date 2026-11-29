@@ -845,6 +845,56 @@ fn lock_store(m: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Favicon pendente: hosts com download **em voo** — sem isso, cada request
+/// de `/fav/<host>` enquanto o ícone não chegava disparava outra busca.
+/// (`OnceLock` porque `HashSet::new` não é const em static.)
+static FAV_EM_VOO: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+/// Hosts que **falharam** nesta sessão: não reagenda a cada hover — uma
+/// tentativa por sessão por host basta (o cache se reconstrói no próximo
+/// arranque). Sem isso, um host bloqueado (Cloudflare) viraria tempestade de
+/// retentativas em fundo a cada passada de mouse.
+static FAV_FALHARAM: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn fav_set(nome: &str) -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    let lock = match nome {
+        "voo" => &FAV_EM_VOO,
+        _ => &FAV_FALHARAM,
+    };
+    lock.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Baixa o favicon de um host **fora do thread da UI** (§8.87). Chamado pela
+/// rota `/fav/` quando o cache não tem o arquivo: responde 404 na hora e
+/// avisa a interface com `fav:ready` quando o ícone chega.
+fn agendar_favicon(app: AppHandle, host: String) {
+    if fav_set("falha").contains(&host) {
+        return; // já falhou nesta sessão: não insiste
+    }
+    {
+        let mut em_voo = fav_set("voo");
+        if !em_voo.insert(host.clone()) {
+            return; // já tem uma busca deste host rodando
+        }
+    }
+    std::thread::spawn(move || {
+        let media = media_dir_cacheada(&app);
+        let ok = linkmeta::favicon_url(&media, &format!("https://{host}/")).is_some();
+        fav_set("voo").remove(&host);
+        if ok {
+            log(&format!("fav: ícone de {host} baixado em fundo -> fav:ready"));
+            let _ = app.emit("fav:ready", serde_json::json!({ "host": host }));
+        } else {
+            log(&format!("fav: ícone de {host} não baixou (fundo); não insiste nesta sessão"));
+            fav_set("falha").insert(host);
+        }
+    });
+}
+
 /// Pasta de mídia **cacheada** (§8.86): os handlers de protocolo custom rodam
 /// no thread da UI (o evento `WebResourceRequested` do WebView2 chega lá) —
 /// cada request que desse um `lock_store` podia ficar atrás de uma gravação
@@ -2797,6 +2847,7 @@ fn resposta_midia_com(
     }
 
     let quer = fim - ini + 1;
+    let t0 = std::time::Instant::now();
     let mut buf = vec![0u8; quer as usize];
     let lidos = (|| -> Option<usize> {
         let mut f = std::fs::File::open(p).ok()?;
@@ -2813,6 +2864,15 @@ fn resposta_midia_com(
     })()
     .unwrap_or(0);
     buf.truncate(lidos);
+    // Este handler roda no thread da UI (§8.86): uma leitura lenta aqui
+    // congela a janela. Registro para diagnóstico.
+    let ms = t0.elapsed().as_millis();
+    if ms > 100 {
+        crate::log(&format!(
+            "protocolo: leitura de {} ({lidos} bytes) levou {ms} ms no thread da UI",
+            p.display()
+        ));
+    }
 
     let mut b = Response::builder()
         .header("Content-Type", mime)
@@ -3881,13 +3941,20 @@ pub fn run() {
                     .collect();
                 let media = media_dir_cacheada(ctx.app_handle());
                 let path = media.join("fav").join(&host);
-                let mut bytes = std::fs::read(&path).ok();
+                let bytes = std::fs::read(&path).ok();
                 if bytes.is_none() && !host.is_empty() {
-                    // Cache apagado (ou entrada importada): baixa uma vez, aqui,
-                    // fora de qualquer lock — assim o ícone se conserta sozinho
-                    // em vez de virar imagem quebrada.
-                    let _ = linkmeta::favicon_url(&media, &format!("https://{host}/"));
-                    bytes = std::fs::read(&path).ok();
+                    // Cache apagado (ou entrada importada): **nunca baixe aqui**.
+                    // Este handler roda no thread da UI — um HTTP lento
+                    // (Cloudflare, rede fora) congelava a janela e derrubava o
+                    // acrílico e os atalhos junto (§8.86/§8.87). Agenda a
+                    // busca em thread de fundo e responde 404 já: a interface
+                    // mostra a inicial do domínio e recarrega o ícone quando
+                    // o evento `fav:ready` avisar que baixou.
+                    agendar_favicon(ctx.app_handle().clone(), host.clone());
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
                 }
                 let mime = bytes
                     .as_deref()
@@ -3920,6 +3987,7 @@ pub fn run() {
                 };
             }
             let bytes = {
+                let t0 = std::time::Instant::now();
                 let state = ctx.app_handle().state::<AppState>();
                 let (cached, full) = {
                     let store = lock_store(&state.store);
@@ -3932,6 +4000,12 @@ pub fn run() {
                         _ => (store.image_bytes(id), None),
                     }
                 };
+                // Decriptação SQLCipher no thread da UI (§8.87): imagem grande
+                // + lock disputado = congelamento. Registro para diagnóstico.
+                let ms = t0.elapsed().as_millis();
+                if ms > 100 {
+                    log(&format!("protocolo: /{kind}/{id} leu o banco em {ms} ms"));
+                }
                 match (cached, full) {
                     (Some(b), _) => Some(b),
                     (None, Some(src)) => {

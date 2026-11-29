@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import type { Entry } from "../lib/types";
 
 /** Primeira letra do domínio do link (tile sem favicon). */
@@ -15,15 +16,40 @@ export function siteLetter(entry: Entry): string {
  * ícone quebrado do navegador na lista.
  */
 export function SiteIcon({ entry }: { entry: Entry }) {
-  const url = entry.link?.icon ?? null;
+  // Sem `icon` gravado (busca de favicon falhou na captura, entrada
+  // importada) a interface **ainda assim** pede `/fav/<host>`: a rota
+  // responde 404 na hora (nunca rede no thread da UI), agenda o download em
+  // fundo e avisa `fav:ready` — o ícone se conserta sozinho (§8.87).
+  const bruto = entry.link?.icon || entry.text || "";
+  const mHost = bruto.match(/\/fav\/([^/?#]+)/);
+  const host = mHost
+    ? decodeURIComponent(mHost[1])
+    : bruto.replace(/^https?:\/\//, "").split(/[/?#]/)[0].replace(/^www\./, "");
+  const url = entry.link?.icon ?? (host ? `http://rayclip.localhost/fav/${host}` : null);
   const [bad, setBad] = useState(false);
-
+  // Recarga quando o favicon baixa em fundo (§8.87): a rota `/fav/` responde
+  // 404 na hora (nunca rede no thread da UI) e o backend avisa `fav:ready`
+  // quando o arquivo chega ao cache.
+  const [tento, setTento] = useState(0);
+  useEffect(() => {
+    if (!host) return;
+    const p = listen<{ host: string }>("fav:ready", (e) => {
+      if (e.payload.host === host) {
+        setBad(false);
+        setTento((t) => t + 1);
+      }
+    });
+    return () => {
+      void p.then((un) => un());
+    };
+  }, [entry.id, entry.link?.icon, entry.text]);
   // Entrada reciclada (mesmo componente, outro link): volta a tentar.
   useEffect(() => setBad(false), [url]);
 
   if (url && !bad) {
     return (
       <img
+        key={tento}
         className="favicon"
         src={url}
         alt=""

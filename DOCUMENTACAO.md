@@ -4437,3 +4437,37 @@ gap entre timers do JS = **54 ms** (janela viva o tempo todo; antes cada
 request lia até 12 MB no thread da UI). Zero linhas `vigia: pump` no log.
 Seek (+5 → 6.00), replay de GIF e embed do YouTube continuam funcionando.
 `cargo test --lib` **66**; clippy 0; tsc 0; i18n 0 faltando.
+
+### 8.87 Favicon fora do cache congelava a janela (medal.tv) — rede banida do thread da UI (v0.1.71)
+
+**Sintoma.** Ainda travava, desta vez ao **passar o mouse** sobre um link do
+medal: congelamento, transparência morta, atalho morto — o mesmo trio da
+§8.86, resto do mesmo mecanismo.
+
+**Causa.** A rota `/fav/<host>`, no **thread da UI**, baixava o favicon
+sincronamente quando o cache não tinha o arquivo (`linkmeta::favicon_url`
+dentro do handler). Passar o mouse sobre um link cujo favicon não estava em
+cache (medal.tv, atrás de Cloudflare) = HTTP lento síncrono no thread da UI →
+"não respondendo" → DWM derruba o acrílico e o pump para de processar os
+atalhos. Segundo buraco: entradas cuja captura não gravou `link.icon`
+nunca pediam `/fav/` — o tile da inicial ficava para sempre mesmo depois do
+arquivo chegar ao cache.
+
+**Proteções (rede banida do thread da UI em toda a app).**
+1. `/fav/` **nunca baixa nada**: cache miss → 404 imediato +
+   `agendar_favicon` — thread de fundo com guarda `FAV_EM_VOO` (uma busca por
+   host por vez) e `FAV_FALHARAM` (host que falhou não se repete na sessão;
+   o cache se reconstrói no próximo arranque). Sucesso → evento `fav:ready`.
+2. `SiteIcon` pede `/fav/<host>` **mesmo sem `icon` gravado** (host derivado
+   do próprio URL do ícone quando existe, senão do texto), cai para o tile da
+   inicial no erro e **recarrega sozinho** no `fav:ready` (bump de `key`).
+3. Instrumentação de lentidão em todo handler: `resposta_midia_com` (leituras
+   de vídeo/áudio) e o bloco `/img`+`/thumb` (decriptação SQLCipher) logam
+   `protocolo: … ms no thread da UI` acima de 100 ms — qualquer futuro ponto
+   de congelamento fica registrado.
+
+**Medido (CDP, build de debug).** Hover repetido sobre o link do medal com o
+favicon apagado do cache: maior gap de timer do JS = **35 ms** (nada de
+congelamento); o ícone volta sozinho após o `fav:ready`. Varredura de hover
+sobre as linhas da lista: 32 ms. Favicon do medal carrega (natural 16 px).
+`cargo test --lib` **66**; clippy 0; tsc 0; i18n 0 faltando.
