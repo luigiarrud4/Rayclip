@@ -28,6 +28,10 @@ pub struct LinkMeta {
     /// faz — GIF de 20 MB vira um mp4 de 2 MB que toca sem gastar CPU.
     #[serde(default)]
     pub cover_video: bool,
+    /// A capa é um **GIF de verdade** (imagem animada, não o loop mp4): a
+    /// interface deixa clicar para rebobinar (GIF não tem seek de verdade).
+    #[serde(default)]
+    pub cover_gif: bool,
     pub url: Option<String>,
     /// Já tentamos buscar metadados e o site não entregou título (bloqueio de
     /// bot, página só de JS). Evita re-tentar a mesma URL a cada abertura.
@@ -91,7 +95,7 @@ pub fn baixar_capa(
     media: &std::path::Path,
     base: &str,
     candidatas: &[String],
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     for bruta in candidatas {
         let alvo = resolve(base, bruta);
         if !url_permitida(&alvo) {
@@ -101,14 +105,15 @@ pub fn baixar_capa(
             continue;
         };
         let video = capa_e_video(&bytes);
-        if !video && sniff_ext(&bytes, &ct).is_none() {
+        let gif = !video && bytes.starts_with(b"GIF8");
+        if !video && !gif && sniff_ext(&bytes, &ct).is_none() {
             continue;
         }
         if bytes.len() >= CAPA_MAX {
             continue; // veio pela metade
         }
         if let Some(url_capa) = guarda_capa(media, &alvo, &bytes) {
-            return Some((url_capa, video));
+            return Some((url_capa, video, gif));
         }
     }
     None
@@ -1059,6 +1064,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
                 if conhecida && bytes.len() < MIDIA_MAX {
                     meta.image_path = guarda_capa(media, &url, &bytes);
                     meta.cover_video = video;
+                    meta.cover_gif = !video && bytes.starts_with(b"GIF8");
                 }
             }
         }
@@ -1103,6 +1109,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         icon: None,
         image_path: None,
         cover_video: false,
+        cover_gif: false,
         fetch_v: Some(FETCH_VERSION),
     };
     if let Some(d) = &meta.description {
@@ -1157,9 +1164,10 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         candidatos.push(format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg"));
         candidatos.push(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
     }
-    if let Some((url_capa, video)) = baixar_capa(media, &url, &candidatos) {
+    if let Some((url_capa, video, gif)) = baixar_capa(media, &url, &candidatos) {
         meta.image_path = Some(url_capa);
         meta.cover_video = video;
+        meta.cover_gif = gif;
     }
 
     Some(meta)

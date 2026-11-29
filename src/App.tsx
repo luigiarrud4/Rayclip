@@ -11,7 +11,7 @@ import { ImageViewer } from "./components/ImageViewer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { EditContentDialog } from "./components/EditContentDialog";
 import * as api from "./api";
-import { groupEntries, matchedOnlyInOcr, mediaUrl } from "./lib/format";
+import { groupEntries, matchedOnlyInOcr, mediaUrl, youtubeEmbed, youtubeId } from "./lib/format";
 import { DEFAULT_IN_APP_KEYS } from "./lib/types";
 import { keycaps, matchAccel, matchAccelLoose } from "./lib/keys";
 import { colorFormats } from "./lib/color";
@@ -954,9 +954,11 @@ export default function App() {
       });
     }
 
-    // Link cuja capa é o loop de vídeo da página de GIF: tocável pelo menu,
-    // igual às imagens — abre o visualizador grande com o vídeo tocando.
-    if (selected.kind === "link" && selected.link?.coverVideo) {
+    // Link cuja capa é o loop de vídeo da página de GIF, ou um vídeo do
+    // YouTube: tocável pelo menu, igual às imagens — abre o visualizador
+    // grande (vídeo local com controles / player do YouTube embutido).
+    const ytSel = youtubeId(selected.kind === "link" ? (selected.link?.url ?? selected.text) : null);
+    if (selected.kind === "link" && (selected.link?.coverVideo || ytSel)) {
       list.push({
         id: "open-preview",
         label: t("Open Preview"),
@@ -1169,7 +1171,9 @@ export default function App() {
         (e.key === " " || e.code === "Space") &&
         !query.trim() &&
         ((selected?.kind === "image" && selected.hasImage) ||
-          (selected?.kind === "link" && selected.link?.coverVideo))
+          (selected?.kind === "link" &&
+            (selected.link?.coverVideo ||
+              !!youtubeId(selected.link?.url ?? selected.text))))
       ) {
         // Espaço só abre a prévia quando não há busca digitada — senão ele
         // continua sendo espaço no campo de filtro.
@@ -1384,6 +1388,12 @@ export default function App() {
           title={viewerEntry.title || viewerEntry.text || t("Image")}
           gif={viewerEntry.gif}
           video={viewerEntry.link?.coverVideo}
+          embed={
+            (() => {
+              const id = youtubeId(viewerEntry.link?.url ?? viewerEntry.text);
+              return id ? youtubeEmbed(id) : undefined;
+            })()
+          }
           onClose={() => setViewerEntry(null)}
           t={t}
         />

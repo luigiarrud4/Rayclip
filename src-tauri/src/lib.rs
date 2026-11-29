@@ -1295,7 +1295,7 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
             "webmeta: {} candidata(s) de {url}",
             candidatas.len()
         ));
-        let Some((capa, video)) = linkmeta::baixar_capa(&media, &url, &candidatas) else {
+        let Some((capa, video, gif)) = linkmeta::baixar_capa(&media, &url, &candidatas) else {
             log(&format!("webmeta: nenhuma capa baixou de {url}"));
             return;
         };
@@ -1307,6 +1307,7 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
                 if let Some(l) = e.link.as_mut() {
                     l.image_path = Some(capa.clone());
                     l.cover_video = video;
+                    l.cover_gif = gif;
                     l.fetch_v = Some(linkmeta::FETCH_VERSION);
                     l.tried = true;
                     pronto = Some(e.clone());
@@ -2704,17 +2705,28 @@ fn mime_de_midia(p: &std::path::Path) -> Option<&'static str> {
 /// parcial (`206` + `Content-Range`) — é legal e informa o tamanho real, então
 /// o player pede o resto.
 fn resposta_midia(p: &std::path::Path, range: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    match mime_de_midia(p) {
+        Some(mime) => resposta_midia_com(p, mime, range),
+        None => tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
+            .body(Vec::new())
+            .unwrap_or_else(|_| tauri::http::Response::new(Vec::new())),
+    }
+}
+
+/// Igual a `resposta_midia`, mas com o mime **explícito** — capas de link
+/// (`/cover/`) têm mimes que o nome do arquivo não revela (mp4/webm guardados
+/// sem extensão).
+fn resposta_midia_com(
+    p: &std::path::Path,
+    mime: &str,
+    range: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     use tauri::http::{Response, StatusCode};
 
     const PEDACO: u64 = 8 * 1024 * 1024;
-
-    let Some(mime) = mime_de_midia(p) else {
-        return Response::builder()
-            .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
-    };
+    let mime = mime.to_string();
     let Ok(meta) = std::fs::metadata(p) else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -3744,7 +3756,8 @@ pub fn run() {
                     let store = lock_store(&state.store);
                     store.media_dir()
                 };
-                let bytes = std::fs::read(media.join("covers").join(&key)).ok();
+                let caminho = media.join("covers").join(&key);
+                let bytes = std::fs::read(&caminho).ok();
                 let mime = bytes
                     .as_deref()
                     .map(|b| {
@@ -3768,6 +3781,17 @@ pub fn run() {
                         }
                     })
                     .unwrap_or("image/png");
+                // Capa em vídeo **sai com Range** (igual a `/video/`): sem isso
+                // o Chromium não consegue buscar posição — os controles de
+                // avançar/voltar do player ficam mortos.
+                if linkmeta::capa_e_video(bytes.as_deref().unwrap_or(&[])) {
+                    let range = request
+                        .headers()
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.to_string());
+                    return resposta_midia_com(&caminho, mime, range.as_deref());
+                }
                 return match bytes {
                     Some(b) => Response::builder()
                         .header("Content-Type", mime)
@@ -4437,6 +4461,20 @@ mod arrasto {
     fn arquivo_que_nao_e_midia_responde_415() {
         let f = arquivo_de_teste("rayclip-texto.txt", 10);
         assert_eq!(resposta_midia(&f, None).status(), 415);
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// Capas de link (`/cover/`) têm mime que o nome do arquivo não revela
+    /// (mp4/webm sem extensão): `resposta_midia_com` recebe o mime explícito e
+    /// responde Range igual — é o que faz os controles de seek funcionarem no
+    /// player de capa de GIF.
+    #[test]
+    fn capa_video_com_mime_explicito_responde_range() {
+        let f = arquivo_de_teste("rayclip-capa-sem-ext", 100);
+        let r = resposta_midia_com(&f, "video/mp4", Some("bytes=0-9"));
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.headers().get("content-type").unwrap(), "video/mp4");
+        assert_eq!(r.headers().get("content-range").unwrap(), "bytes 0-9/100");
         let _ = std::fs::remove_file(&f);
     }
 

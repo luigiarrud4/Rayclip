@@ -180,6 +180,7 @@ export function ImageViewer({
   title,
   gif,
   video,
+  embed,
   onClose,
   t,
 }: {
@@ -188,6 +189,8 @@ export function ImageViewer({
   gif?: boolean;
   /** A fonte é um vídeo (capa de link animado): toca com controles, mudo. */
   video?: boolean;
+  /** A fonte é um player do YouTube: iframe oficial, com os controles dele. */
+  embed?: string;
   onClose: () => void;
   t: (s: string) => string;
 }) {
@@ -238,7 +241,16 @@ export function ImageViewer({
           </span>
         </div>
         <div className="viewer-body">
-          {video ? (
+          {embed ? (
+            <iframe
+              className="yt-embed viewer-yt"
+              src={embed}
+              title="YouTube video player"
+              allow="accelerometer; autoplay; encrypted-media; picture-in-picture"
+              allowFullScreen
+              referrerPolicy="strict-origin-when-cross-origin"
+            />
+          ) : video ? (
             <video
               className="viewer-video"
               src={src}

@@ -30,6 +30,45 @@ export const mediaUrl = (
 /** Compatibilidade: caminho local vai pelo asset protocol. */
 export const imageUrl = fileUrl;
 
+/**
+ * Id de vídeo do YouTube em qualquer formato comum de URL (watch?v=, youtu.be,
+ * shorts, embed, live). `null` para qualquer outro site.
+ */
+export const youtubeId = (url?: string | null): string | null => {
+  if (!url) return null;
+  const rest = url.split("://")[1] ?? url;
+  const host = (rest.split(/[/?#]/)[0] ?? "").toLowerCase();
+  const valid = (s: string) =>
+    s.length > 0 && s.length <= 24 && /^[A-Za-z0-9_-]+$/.test(s);
+  if (host.endsWith("youtu.be")) {
+    const id = rest.split("/")[1]?.split(/[?#]/)[0] ?? "";
+    return valid(id) ? id : null;
+  }
+  if (!host.includes("youtube.")) return null;
+  const slash = rest.indexOf("/");
+  if (slash < 0) return null;
+  const tail = rest.slice(slash + 1);
+  const vm = tail.match(/[?&]v=([^&#]+)/);
+  if (vm && valid(vm[1])) return vm[1];
+  for (const prefix of ["shorts/", "embed/", "live/", "v/"]) {
+    if (tail.startsWith(prefix)) {
+      const id = tail.slice(prefix.length).split(/[?#/]/)[0];
+      if (valid(id)) return id;
+    }
+  }
+  return null;
+};
+
+/**
+ * Player embutido do YouTube (`youtube-nocookie.com`, modo sem cookies).
+ * Não precisa de conta nem chave de API — é o mesmo iframe do botão
+ * "Compartilhar > Incorporar" do YouTube. `mute=1` é o que deixa o autoplay
+ * passar; `playlist=<id>` é o truque oficial para `loop=1` funcionar num
+ * vídeo único; `rel=0` restringe os vídeos sugeridos ao canal.
+ */
+export const youtubeEmbed = (id: string): string =>
+  `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=1&loop=1&playlist=${id}&rel=0&playsinline=1`;
+
 export function displayTitle(e: Entry, t?: T, lang: Lang = "en"): string {
   if (e.title) return e.title;
   if (e.kind === "image") {

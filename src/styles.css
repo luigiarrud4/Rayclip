@@ -841,8 +841,28 @@ body {
 .link-cover {
   display: block;
   width: 100%;
-  max-height: 168px;
-  object-fit: cover;
+  /* Encaixa como a mídia tocável faz: proporção natural da imagem, sem o
+     corte `cover` de 168 px que recortava a miniatura. */
+  max-height: 420px;
+  object-fit: contain;
+  background: #000;
+}
+.link-cover-gif {
+  cursor: pointer;
+}
+/* Player do YouTube embutido: 16:9 dentro do cartão, dentro da prévia
+   grande ocupa o corpo inteiro. */
+.yt-embed {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  background: #000;
+}
+.viewer-yt {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
 }
 /* Capa que é o loop mp4/webm da página de GIF: fundo preto para o primeiro
    quadro não piscar branco enquanto o vídeo carrega. */

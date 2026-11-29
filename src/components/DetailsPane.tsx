@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { Entry } from "../lib/types";
 import { entryText, linkWebMeta, ocrDisponivel } from "../api";
-import { displayTitle, fileUrl, formatBytes, mediaUrl, shortPath } from "../lib/format";
+import { displayTitle, fileUrl, formatBytes, mediaUrl, shortPath, youtubeEmbed, youtubeId } from "../lib/format";
 import { FileIcon, FolderIcon } from "../lib/icons";
 import type { T } from "../lib/i18n";
 import { kindLabel } from "../lib/i18n";
@@ -70,6 +70,9 @@ export function DetailsPane({
   // Capa do link: se o arquivo sumiu (cache limpo, banco restaurado), a imagem
   // quebra e a prévia fica vazia — aí entra o bloco com o ícone do site.
   const [coverOk, setCoverOk] = useState(true);
+  // GIF de verdade não tem seek: clicar na capa remonta o `<img>` e a
+  // animação recomeça do quadro 0 — o “rebobinar” que o formato permite.
+  const [gifKey, setGifKey] = useState(0);
   // Uma tentativa por entrada e por sessão: o Chromium escondido custa um
   // render, então nada de repetir a cada seleção. Só dispara com a entrada
   // **aberta** aqui no painel e sem capa — nunca em segundo plano.
@@ -91,6 +94,9 @@ export function DetailsPane({
       ? entry.link.imagePath
       : fileUrl(entry.link.imagePath)
     : "";
+  // YouTube tocável dentro do app: o id sai da URL copiada (watch, youtu.be,
+  // shorts, live, embed).
+  const ytId = youtubeId(entry?.link?.url ?? entry?.text);
   useEffect(() => setCoverOk(true), [entry?.id, cover]);
 
   useEffect(() => {
@@ -260,8 +266,24 @@ export function DetailsPane({
       )}
 
       {entry.kind === "link" && (
-        <div className={`link-card${entry.link?.coverVideo ? " link-card-midia" : ""}`}>
-          {cover && coverOk ? (
+        <div className={`link-card${entry.link?.coverVideo || ytId ? " link-card-midia" : ""}`}>
+          {ytId ? (
+            // YouTube: player embutido oficial (youtube-nocookie, sem conta e
+            // sem chave de API) — os controles de seek/pular são os do
+            // próprio YouTube, e `mute=1` é o que autoriza o autoplay.
+            <div className="preview preview-media yt-wrap">
+              <iframe
+                className="yt-embed"
+                key={ytId}
+                src={youtubeEmbed(ytId)}
+                title="YouTube video player"
+                allow="accelerometer; autoplay; encrypted-media; picture-in-picture"
+                allowFullScreen
+                referrerPolicy="strict-origin-when-cross-origin"
+              />
+              <span className="media-hint">{t("Muted by default")}</span>
+            </div>
+          ) : cover && coverOk ? (
             entry.link?.coverVideo ? (
               // Página de GIF que entrega o loop em mp4/webm: **player de
               // verdade**, igual aos vídeos copiados — com controles, mudo por
@@ -285,13 +307,27 @@ export function DetailsPane({
                 <span className="media-hint">{t("Muted by default")}</span>
               </div>
             ) : (
-              <img
-                className="link-cover"
-                src={cover}
-                alt=""
-                draggable={false}
-                onError={() => setCoverOk(false)}
-              />
+              <>
+                <img
+                  className={`link-cover${entry.link?.coverGif ? " link-cover-gif" : ""}`}
+                  key={gifKey}
+                  src={cover}
+                  alt=""
+                  draggable={false}
+                  onClick={
+                    entry.link?.coverGif
+                      ? () => {
+                          // Remonta o elemento: a animação volta ao quadro 0.
+                          setGifKey((k) => k + 1);
+                        }
+                      : undefined
+                  }
+                  onError={() => setCoverOk(false)}
+                />
+                {entry.link?.coverGif && (
+                  <span className="media-hint">{t("Click to rewind")}</span>
+                )}
+              </>
             )
           ) : (
             // Sem capa (página sem og:image, arquivo de CDN, arquivo apagado):

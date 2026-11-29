@@ -383,6 +383,7 @@ Object.assign(PT, {
     "O modo Offline e privado está ligado — desligue para instalar a atualização",
   "This format cannot be played here": "Este formato não pode ser reproduzido aqui",
   "Muted by default": "Sem som por padrão",
+  "Click to rewind": "Clique para rebobinar",
 });
 
 Object.assign(PT, {

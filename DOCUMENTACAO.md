@@ -4362,3 +4362,37 @@ vídeos" também não o contava.
 tocando, controles, mudo, loop. Visualizador grande: 576×1024 tocando, src
 `rayclip.localhost/cover/…`. Filtro "Somente vídeos": o link aparece na lista.
 `tsc` 0; clippy 0; i18n 0 faltando (318 usos).
+
+### 8.85 Capas de link encaixam como mídia; YouTube tocável; seek em capas de vídeo (v0.1.69)
+
+**Três pedidos, uma rodada.**
+
+1. **Capas de link encaixam como os vídeos.** `.link-cover` troca
+   `object-fit: cover; max-height: 168px` (recorte que espremia) por
+   `object-fit: contain; max-height: 420px` sobre fundo preto — a miniatura
+   aparece inteira, com a proporção natural, igual ao player de mídia.
+
+2. **YouTube tocável no app, sem conta.** O embed oficial
+   `https://www.youtube-nocookie.com/embed/<id>?autoplay=1&mute=1&loop=1&playlist=<id>&rel=0`
+   não exige conta nem chave de API (é o mesmo iframe do botão
+   Compartilhar → Incorporar; documentação do YouTube, "Embed videos &
+   playlists"). `youtubeId()` no frontend reconhece watch?v=, youtu.be,
+   shorts, live e embed. O painel de detalhes e a prévia grande
+   (`ImageViewer` ganhou a prop `embed`) renderizam o iframe; o CSP saiu de
+   `frame-src 'none'` para `frame-src https://www.youtube-nocookie.com` — o
+   iframe é governado só por `frame-src`; o conteúdo interno segue a CSP do
+   próprio YouTube. O menu ganha "Abrir prévia (Espaço)" para esses links.
+   Medido: iframe 16:9 no painel; no visualizador o player do YouTube toca e
+   `seekTo(10)`/`seekTo(3)` mudam a posição (11.4 s / 4.5 s).
+
+3. **Rebobinar/avançar/voltar em mídia de link.** Causa da mortalidade dos
+   controles: a rota `/cover/` servia o arquivo **inteiro sem Range** — o
+   Chromium exige `Range`/`206` para buscar posição. `resposta_midia` foi
+   refatorada em `resposta_midia_com(p, mime, range)` (mime explícito, porque
+   as capas não têm extensão) e a rota `/cover/` agora serve capas
+   `capa_e_video` por ela. Teste novo `capa_video_com_mime_explicito_responde_range`
+   (**66 testes**). Medido no player de capa Klipy: duração conhecida (7.40 s),
+   pausa em 1.0, +5 → 6.00, −4 → 2.00. GIF de verdade não tem seek — `LinkMeta`
+   ganhou `cover_gif` (serde default, sem migração) e a interface deixa
+   **clicar na capa para rebobinar** (remonta o `<img>`, animação volta ao
+   quadro 0), com a dica "Click to rewind"/"Clique para rebobinar".

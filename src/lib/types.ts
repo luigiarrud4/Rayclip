@@ -23,6 +23,8 @@ export interface LinkMeta {
   tried?: boolean;
   /** A capa é um loop mp4/webm (página de GIF): toca em `<video>`, não `<img>`. */
   coverVideo?: boolean;
+  /** A capa é um GIF de verdade (imagem animada): clique rebobina. */
+  coverGif?: boolean;
 }
 
 export interface Entry {
