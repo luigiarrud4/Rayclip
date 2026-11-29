@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_HIDE, SW_SHOW,
+    SetForegroundWindow, SetTimer, ShowWindow, SwitchToThisWindow, SW_HIDE, SW_SHOW,
 };
 
 /// Monotonic clipboard change counter. Cheap: no clipboard read required.
@@ -646,7 +646,7 @@ unsafe extern "system" fn moldura_proc(
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCHITTEST, WM_NCPAINT,
-        WM_STYLECHANGED, WM_THEMECHANGED,
+        WM_STYLECHANGED, WM_THEMECHANGED, WM_TIMER,
     };
     // Mensagens **não documentadas** que o Windows manda para quem desenha a
     // legenda no caminho clássico (o mesmo que o "Aero glass" usa quando a
@@ -743,6 +743,12 @@ unsafe extern "system" fn moldura_proc(
             0
         }
         WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+        // Batimento do pump da UI (§8.86): barato (uma store atômica) e prova
+        // que o loop de mensagens está vivo. Segue para o DefSubclassProc.
+        WM_TIMER if wp == TIMER_BOMBEIO => {
+            bombeio_agora();
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
         // Reafirma em segundo plano: chamar `DwmSetWindowAttribute` ou
         // `SetWindowPos` dentro do callback de mudança de estilo é pedir
         // recursão.
@@ -856,6 +862,24 @@ fn borda_de_resize(hwnd: HWND) -> isize {
 
 static MOLDA_INSTALADA: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// Batimento do **pump de mensagens da UI** (§8.86): um `WM_TIMER` de 1 s que
+/// a subclassa vê a cada despacho. O vigia compara com o relógio: atraso
+/// grande = thread da UI presa (o sintoma que o usuário via ao abrir um GIF
+/// de link — janela "não respondendo", DWM derruba o acrílico e os atalhos
+/// param de responder). Registro de diagnóstico + base para recuperação.
+pub static BOMBEIO_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub const TIMER_BOMBEIO: usize = 0x5243; // "RC" — id nosso, não colide
+
+pub fn bombeio_agora() {
+    BOMBEIO_MS.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Recalcula a área não-cliente da janela **agora**.
 ///
 /// É o passo que faltava. A janela nasce com `WS_CAPTION` (é o tao quem monta o
@@ -952,10 +976,16 @@ pub fn sem_moldura(h: isize) -> i32 {
         let ocupada = unsafe { SetWindowSubclass(h as HWND, moldura_proc, 1, 0) };
         if ocupada != 0 {
             MOLDA_INSTALADA.store(h, Ordering::Relaxed);
+            // Batimento do pump: 1 Hz, sem callback (WM_TIMER chega à janela).
+            unsafe {
+                SetTimer(h as HWND, TIMER_BOMBEIO, 1000, None);
+            }
+            bombeio_agora();
         }
     }
     hr
 }
+
 /// `(altura, largura)` da área não-cliente: `janela − cliente`.
 pub fn faixa_nc(h: isize) -> (i32, i32) {
     if h == 0 {

@@ -4396,3 +4396,44 @@ tocando, controles, mudo, loop. Visualizador grande: 576×1024 tocando, src
    ganhou `cover_gif` (serde default, sem migração) e a interface deixa
    **clicar na capa para rebobinar** (remonta o `<img>`, animação volta ao
    quadro 0), com a dica "Click to rewind"/"Clique para rebobinar".
+
+### 8.86 Fallbacks contra o congelamento ao abrir GIF de link (v0.1.70)
+
+**Sintoma.** De vez em quando, ao abrir um GIF do Klipy: o app congela
+temporariamente, a transparência para de funcionar e o atalho de teclado
+também. Tudo junto — assinatura clássica de **thread da UI preso**: a janela
+entra em "não respondendo", o DWM derruba o acrílico da janela e o pump para
+de processar `WM_HOTKEY`.
+
+**Causa raiz.** Os handlers de protocolo custom (`register_uri_scheme_protocol`)
+rodam **no thread da UI** — o evento `WebResourceRequested` do WebView2 chega
+lá e o closure roda síncrono. A rota `/cover/` fazia `std::fs::read` do
+arquivo **inteiro** (até `CAPA_MAX` = 12 MB) **e** um `lock_store` em **cada
+request**. Um vídeo de capa em loop dispara requests o tempo todo: leituras
+de 12 MB + contenção de lock no thread da UI = travadas periódicas.
+
+**Fallbacks (o app não para mais).**
+1. **Handler barato por construção.** Sniff de mime com **leitura parcial de
+   32 bytes** (nunca o arquivo inteiro); `media_dir` cacheado em
+   `MEDIA_DIR: OnceLock` (primado no setup) — as rotas `/src/`, `/cover/` e
+   `/fav/` não tocam mais no `lock_store`; capas em vídeo saem por
+   `resposta_midia_com` com Range; `PEDACO` de `/video/` baixou de 8 MB para
+   2 MB para limitar o custo síncrono por request no thread da UI.
+2. **Watchdog de autoplay no frontend.** O `<video>` de capa ganha
+   `preload="metadata"` e um guarda de 6 s: se não chegar `playing`
+   (`readyState < 3`), o autoplay desliga e o vídeo fica pausado — um decode
+   preso não pode mais carregar o renderer em loop infinito; o usuário aperta
+   play manualmente.
+3. **Vigia do pump da UI.** `WM_TIMER` de 1 Hz (id `TIMER_BOMBEIO`,
+   instalado junto com a subclassa) alimenta `win32::BOMBEIO_MS`; o vigia
+   (30 s) compara com o relógio: atraso > 15 s → log
+   `vigia: pump da UI preso ha X ms` + cutucão `WM_NULL` no pump. A
+   recuperação do vidro e dos atalhos continua pelos itens 1 e 2 do vigia
+   assim que o pump voltar — e agora temos registro do evento para
+   diagnóstico.
+
+**Medido (CDP, build de debug).** Vídeo de capa Klipy em loop por 20 s: maior
+gap entre timers do JS = **54 ms** (janela viva o tempo todo; antes cada
+request lia até 12 MB no thread da UI). Zero linhas `vigia: pump` no log.
+Seek (+5 → 6.00), replay de GIF e embed do YouTube continuam funcionando.
+`cargo test --lib` **66**; clippy 0; tsc 0; i18n 0 faltando.

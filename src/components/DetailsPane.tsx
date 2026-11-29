@@ -302,6 +302,29 @@ export function DetailsPane({
                   controls
                   playsInline
                   controlsList="nodownload"
+                  preload="metadata"
+                  ref={(el) => {
+                    // Fallback (§8.86): um vídeo que nunca chega a `playing`
+                    // (decode preso, arquivo truncado) não pode ficar para
+                    // sempre tentando autoplay e carregar o renderer — depois
+                    // de 6 s desligamos o autoplay; o usuário pode apertar
+                    // play manualmente.
+                    if (!el) return;
+                    const timer = window.setTimeout(() => {
+                      if (el.readyState < 3) {
+                        el.autoplay = false;
+                        el.pause();
+                        console.warn(
+                          "rayclip: capa de video nao carregou em 6s — autoplay desligado (fallback)"
+                        );
+                      }
+                    }, 6000);
+                    el.addEventListener(
+                      "playing",
+                      () => window.clearTimeout(timer),
+                      { once: true }
+                    );
+                  }}
                   onError={() => setCoverOk(false)}
                 />
                 <span className="media-hint">{t("Muted by default")}</span>

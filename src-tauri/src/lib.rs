@@ -845,6 +845,27 @@ fn lock_store(m: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Pasta de mídia **cacheada** (§8.86): os handlers de protocolo custom rodam
+/// no thread da UI (o evento `WebResourceRequested` do WebView2 chega lá) —
+/// cada request que desse um `lock_store` podia ficar atrás de uma gravação
+/// de captura e congelar a janela. O diretório é fixo na sessão; cacheia na
+/// primeira consulta.
+static MEDIA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn media_dir_cacheada(app: &AppHandle) -> std::path::PathBuf {
+    if let Some(d) = MEDIA_DIR.get() {
+        return d.clone();
+    }
+    let d = app
+        .try_state::<AppState>()
+        .map(|st| lock_store(&st.store).media_dir());
+    if let Some(d) = d {
+        let _ = MEDIA_DIR.set(d.clone());
+        return d;
+    }
+    std::path::PathBuf::new()
+}
+
 fn lock_settings(m: &Mutex<settings::Settings>) -> std::sync::MutexGuard<'_, settings::Settings> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2725,7 +2746,7 @@ fn resposta_midia_com(
     use std::io::{Read, Seek, SeekFrom};
     use tauri::http::{Response, StatusCode};
 
-    const PEDACO: u64 = 8 * 1024 * 1024;
+    const PEDACO: u64 = 2 * 1024 * 1024;
     let mime = mime.to_string();
     let Ok(meta) = std::fs::metadata(p) else {
         return Response::builder()
@@ -3052,6 +3073,35 @@ fn vigia_estado(app: AppHandle) {
                 serde_json::json!({ "enabled": agora_trans }),
             );
             let _ = app.emit("settings:changed", ());
+        }
+
+        // 4) Pump da UI preso? (§8.86) O `WM_TIMER` de 1 Hz da subclassa
+        // alimenta `BOMBEIO_MS`. Atraso grande = thread da UI travada — a
+        // janela entra em "não respondendo", o DWM derruba o acrílico e os
+        // atalhos param de ser processados. Aqui: registrar o evento e dar
+        // um cutucão (`WM_NULL`) no pump; a recuperação do vidro/atalhos
+        // acontece pelos itens 1 e 2 assim que o pump voltar.
+        if let Some(win) = app.get_webview_window("main") {
+            if let Ok(h) = win.hwnd() {
+                let ultimo = win32::BOMBEIO_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if ultimo > 0 {
+                    let agora = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let atraso = agora.saturating_sub(ultimo);
+                    if atraso > 15_000 {
+                        log(&format!(
+                            "vigia: pump da UI preso ha {atraso} ms -> WM_NULL e reavaliacao"
+                        ));
+                        unsafe {
+                            use windows_sys::Win32::Foundation::HWND;
+                            use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+                            PostMessageW(h.0 as HWND, 0, 0, 0); // WM_NULL
+                        }
+                    }
+                }
+            }
         }
 
         // 2) Vidro do DWM.
@@ -3723,11 +3773,7 @@ pub fn run() {
                     .collect();
                 let arquivo = format!("{nome}.png");
                 let valido = nome.starts_with("src-") && nome.len() > 4;
-                let media = {
-                    let state = ctx.app_handle().state::<AppState>();
-                    let store = lock_store(&state.store);
-                    store.media_dir()
-                };
+                let media = media_dir_cacheada(ctx.app_handle());
                 let bytes = if valido {
                     std::fs::read(media.join(&arquivo)).ok()
                 } else {
@@ -3751,40 +3797,37 @@ pub fn run() {
                     .chars()
                     .filter(|c| c.is_ascii_hexdigit())
                     .collect();
-                let media = {
-                    let state = ctx.app_handle().state::<AppState>();
-                    let store = lock_store(&state.store);
-                    store.media_dir()
+                let caminho = media_dir_cacheada(ctx.app_handle()).join("covers").join(&key);
+                // Sniff com **leitura parcial** (32 bytes): este handler roda no
+                // thread da UI — ler o arquivo inteiro (até 12 MB) em cada
+                // request de vídeo congelava a janela (§8.86).
+                let mut cab = [0u8; 32];
+                let n = std::fs::File::open(&caminho)
+                    .and_then(|mut f| std::io::Read::read(&mut f, &mut cab))
+                    .unwrap_or(0);
+                let cabeca = &cab[..n];
+                let mime = if n == 0 || cabeca.starts_with(&[0x89, b'P', b'N', b'G']) {
+                    "image/png"
+                } else if cabeca.starts_with(&[0xFF, 0xD8]) {
+                    "image/jpeg"
+                } else if cabeca.starts_with(b"GIF8") {
+                    "image/gif"
+                } else if linkmeta::capa_e_video(cabeca) {
+                    // Capa que é o loop mp4/webm de uma página de GIF.
+                    if n > 12 && &cab[8..12] == b"WEBM" {
+                        "video/webm"
+                    } else {
+                        "video/mp4"
+                    }
+                } else if cabeca.starts_with(b"RIFF") {
+                    "image/webp"
+                } else {
+                    "image/x-icon"
                 };
-                let caminho = media.join("covers").join(&key);
-                let bytes = std::fs::read(&caminho).ok();
-                let mime = bytes
-                    .as_deref()
-                    .map(|b| {
-                        if b.starts_with(&[0x89, b'P', b'N', b'G']) {
-                            "image/png"
-                        } else if b.starts_with(&[0xFF, 0xD8]) {
-                            "image/jpeg"
-                        } else if b.starts_with(b"GIF8") {
-                            "image/gif"
-                        } else if linkmeta::capa_e_video(b) {
-                            // Capa que é o loop mp4/webm de uma página de GIF.
-                            if b.len() > 12 && &b[8..12] == b"WEBM" {
-                                "video/webm"
-                            } else {
-                                "video/mp4"
-                            }
-                        } else if b.starts_with(b"RIFF") {
-                            "image/webp"
-                        } else {
-                            "image/x-icon"
-                        }
-                    })
-                    .unwrap_or("image/png");
                 // Capa em vídeo **sai com Range** (igual a `/video/`): sem isso
                 // o Chromium não consegue buscar posição — os controles de
                 // avançar/voltar do player ficam mortos.
-                if linkmeta::capa_e_video(bytes.as_deref().unwrap_or(&[])) {
+                if linkmeta::capa_e_video(cabeca) {
                     let range = request
                         .headers()
                         .get("range")
@@ -3792,6 +3835,7 @@ pub fn run() {
                         .map(|v| v.to_string());
                     return resposta_midia_com(&caminho, mime, range.as_deref());
                 }
+                let bytes = std::fs::read(&caminho).ok();
                 return match bytes {
                     Some(b) => Response::builder()
                         .header("Content-Type", mime)
@@ -3835,11 +3879,7 @@ pub fn run() {
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
                     .collect();
-                let media = {
-                    let state = ctx.app_handle().state::<AppState>();
-                    let store = lock_store(&state.store);
-                    store.media_dir()
-                };
+                let media = media_dir_cacheada(ctx.app_handle());
                 let path = media.join("fav").join(&host);
                 let mut bytes = std::fs::read(&path).ok();
                 if bytes.is_none() && !host.is_empty() {
@@ -4002,6 +4042,9 @@ pub fn run() {
                 let mut store = lock_store(&state.store);
                 store.set_max_entries(cfg.max_entries);
                 store.purge_older_than(cfg.retention_days);
+                // Primeia o cache de media_dir: os handlers de protocolo não
+                // devem precisar do lock do store no thread da UI (§8.86).
+                let _ = MEDIA_DIR.set(store.media_dir());
             }
 
             // O app roda **elevado por padrão** (manifesto `requireAdministrator`
