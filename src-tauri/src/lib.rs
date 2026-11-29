@@ -1326,6 +1326,124 @@ fn run_link_for(app: AppHandle, id: String, forcar: bool) {
 /// sem capa (klipy.com e afins respondem 403 "Just a moment…" a qualquer outro
 /// cliente). Roda numa thread: abre o WebView2 invisível, pega as URLs e baixa
 /// a capa. Devolve `true` se começou.
+/// Trabalho da busca de capa pelo WebView2 oculto (§8.88).
+///
+/// Roda numa thread própria e **só** deve ser chamada com a janela escondida:
+/// abrir a janela oculta é trabalho de thread da UI (`run_on_main_thread`) e
+/// congela o app se a janela principal estiver na tela.
+fn buscar_capa_webmeta(app: AppHandle, id: String, url: String, media: std::path::PathBuf) {
+    let Some(candidatas) = webmeta::buscar(&app, &url) else {
+        log(&format!("webmeta: nada em {url} — marca como tentada (nao repete)"));
+        marcar_tentada(&app, &id);
+        return;
+    };
+    log(&format!(
+        "webmeta: {} candidata(s) de {url}",
+        candidatas.len()
+    ));
+    let Some((capa, video, gif)) = linkmeta::baixar_capa(&media, &url, &candidatas) else {
+        log(&format!("webmeta: nenhuma capa baixou de {url} — marca como tentada"));
+        marcar_tentada(&app, &id);
+        return;
+    };
+    let state = app.state::<AppState>();
+    {
+        let mut store = lock_store(&state.store);
+        let mut pronto: Option<Entry> = None;
+        for e in store.entries.iter_mut().filter(|e| e.id == id) {
+            if let Some(l) = e.link.as_mut() {
+                l.image_path = Some(capa.clone());
+                l.cover_video = video;
+                l.cover_gif = gif;
+                l.fetch_v = Some(linkmeta::FETCH_VERSION);
+                l.tried = true;
+                pronto = Some(e.clone());
+            }
+        }
+        let Some(e) = pronto else { return };
+        store.touch(&e);
+    }
+    log(&format!("webmeta: capa de {url} ({})", if video { "video" } else { "imagem" }));
+    notify_changed(&app);
+}
+
+/// Ids que já tiveram a capa buscada pelo WebView2 oculto nesta execução.
+///
+/// Sem esta guarda, um site **sem capa nenhuma** (justbeamit) fazia a busca de
+/// novo a cada hover — cada tentativa cria uma janela WebView2 no thread da UI
+/// e o app inteiro trava (§8.88).
+fn webmeta_tentadas() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Marca a entrada como já tentada: o `link_pending` para de enfileirar e o
+/// próximo arranque não repete a tentativa.
+fn marcar_tentada(app: &AppHandle, id: &str) {
+    let state = app.state::<AppState>();
+    let mut store = lock_store(&state.store);
+    if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
+        if let Some(l) = e.link.as_mut() {
+            l.tried = true;
+            l.fetch_v = Some(linkmeta::FETCH_VERSION);
+            let e = e.clone();
+            store.touch(&e);
+        }
+    }
+}
+
+/// Aproveita a janela escondida para buscar as capas que ficaram pendentes.
+///
+/// É o único momento seguro: nada de criar WebView2 com o app na tela.
+fn tentar_capas_pendentes(app: AppHandle) {
+    static RODANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if RODANDO.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let ids: Vec<String> = {
+            let state = app.state::<AppState>();
+            let store = lock_store(&state.store);
+            let ja = webmeta_tentadas();
+            let mut v: Vec<String> = Vec::new();
+            for e in store.entries.iter().filter(|e| e.kind == "link") {
+                if e.link
+                    .as_ref()
+                    .is_some_and(|l| l.image_path.is_none() && !l.tried)
+                    && !ja.contains(&e.id)
+                {
+                    v.push(e.id.clone());
+                }
+            }
+            v.truncate(2);
+            v
+        };
+        for id in ids {
+            // A janela pode ter voltado a aparecer (atalho): aborta.
+            if visible_now(&app) {
+                break;
+            }
+            let (url, media) = {
+                let state = app.state::<AppState>();
+                let store = lock_store(&state.store);
+                let url = store
+                    .get(&id)
+                    .and_then(|e| e.link.as_ref().and_then(|l| l.url.clone()).or_else(|| e.text.clone()))
+                    .unwrap_or_default();
+                (url, store.media_dir())
+            };
+            if url.is_empty() || !webmeta_tentadas().insert(id.clone()) {
+                continue;
+            }
+            buscar_capa_webmeta(app.clone(), id, url, media);
+        }
+        RODANDO.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
 #[tauri::command]
 fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<bool, String> {
     let (url, precisa, media) = {
@@ -1354,42 +1472,22 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
             return Ok(false);
         }
     }
+    // **Nunca** com a janela na tela: abrir o WebView2 oculto é trabalho de
+    // thread da UI e congela o app (§8.88). Fica para a próxima vez que a
+    // janela esconder (`tentar_capas_pendentes`).
+    if visible_now(&app) {
+        return Ok(false);
+    }
     if webmeta::ocupado() {
         return Ok(false);
     }
-    std::thread::spawn(move || {
-        let Some(candidatas) = webmeta::buscar(&app, &url) else {
-            log(&format!("webmeta: nada em {url}"));
-            return;
-        };
-        log(&format!(
-            "webmeta: {} candidata(s) de {url}",
-            candidatas.len()
-        ));
-        let Some((capa, video, gif)) = linkmeta::baixar_capa(&media, &url, &candidatas) else {
-            log(&format!("webmeta: nenhuma capa baixou de {url}"));
-            return;
-        };
-        let state = app.state::<AppState>();
-        {
-            let mut store = lock_store(&state.store);
-            let mut pronto: Option<Entry> = None;
-            for e in store.entries.iter_mut().filter(|e| e.id == id) {
-                if let Some(l) = e.link.as_mut() {
-                    l.image_path = Some(capa.clone());
-                    l.cover_video = video;
-                    l.cover_gif = gif;
-                    l.fetch_v = Some(linkmeta::FETCH_VERSION);
-                    l.tried = true;
-                    pronto = Some(e.clone());
-                }
-            }
-            let Some(e) = pronto else { return };
-            store.touch(&e);
-        }
-        log(&format!("webmeta: capa de {url} ({})", if video { "video" } else { "imagem" }));
-        notify_changed(&app);
-    });
+    // Uma tentativa por entrada por execução: site sem capa (justbeamit) não
+    // vira laço de janelas ocultas a cada hover.
+    if !webmeta_tentadas().insert(id.clone()) {
+        return Ok(false);
+    }
+    let app2 = app.clone();
+    std::thread::spawn(move || buscar_capa_webmeta(app2, id, url, media));
     Ok(true)
 }
 
@@ -3370,6 +3468,9 @@ fn hide_fast(win: &tauri::WebviewWindow, hwnd: isize) {
     }
     set_shown(false);
     win32::hide_now(hwnd);
+    // Agora é seguro: a janela oculta do WebView2 pode ser criada sem congelar
+    // a principal (§8.88). Só roda quando há links sem capa não tentados.
+    tentar_capas_pendentes(win.app_handle().clone());
     // `hide()` só serve para o estado interno do Tauri; ele despacha para a
     // thread principal (que pode estar ocupada), então roda fora do caminho.
     let win = win.clone();

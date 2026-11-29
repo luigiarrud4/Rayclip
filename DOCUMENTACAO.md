@@ -4471,3 +4471,37 @@ favicon apagado do cache: maior gap de timer do JS = **35 ms** (nada de
 congelamento); o ícone volta sozinho após o `fav:ready`. Varredura de hover
 sobre as linhas da lista: 32 ms. Favicon do medal carrega (natural 16 px).
 `cargo test --lib` **66**; clippy 0; tsc 0; i18n 0 faltando.
+
+### 8.88 Site sem capa (justbeamit) travava o app em laço (v0.1.72)
+
+**Sintoma.** Passar o mouse sobre o link do justbeamit congelava o app de novo
+— transparência e atalho junto, o mesmo trio das §8.86/§8.87.
+
+**Causa.** O justbeamit **não tem capa** (`og:image`), então
+`link.image_path` fica nulo para sempre. E `link_web_meta` — chamada a cada
+seleção, e o hover seleciona — testa exatamente `falta_capa`. Logo:
+
+1. cada hover disparava `webmeta::buscar`;
+2. `webmeta::buscar` **cria uma janela WebView2 oculta** em
+   `run_on_main_thread` e espera o `build()` **no thread da UI** → congelamento;
+3. o caminho de falha (`webmeta: nada em …` / `nenhuma capa baixou`) saía
+   **sem marcar `tried`**, então o `link_pending` também reenfileirava;
+4. resultado: laço infinito de janelas ocultas no thread da UI.
+
+**Correção (três travas).**
+1. **Nunca com a janela na tela.** `link_web_meta` devolve `false` cedo se
+   `visible_now()` — criar o WebView2 oculto é trabalho de thread da UI.
+2. **Uma tentativa por entrada por execução** (`webmeta_tentadas`): o mesmo
+   link não pode reiniciar a busca a cada passada de mouse.
+3. **A falha marca `tried`** (`marcar_tentada`): some do `link_pending` e não
+   volta no próximo arranque. O trabalho adiado acontece na hora certa: ao
+   esconder, `hide_fast` chama `tentar_capas_pendentes`, que busca até 2 capas
+   por vez **em fundo**, aborta se a janela reaparecer, e só toca em entradas
+   `!tried` (sem repetir fracasso).
+
+**Medido (CDP, build de debug, entrada do justbeamit na tela).** 25 passadas de
+mouse em 12 s: maior gap de timer do JS = **27 ms**; **zero** linhas
+`webmeta:` novas no log; `tried` da entrada continua `true` (o laço não
+recomeça). 6 ciclos esconder/mostrar: 1301 ms por ciclo, igual ao tempo dos
+próprios sleeps (nenhuma latência extra); `vigia: pump` = 0. Hover contínuo:
+28 ms. `cargo test --lib` **66**; clippy 0.
