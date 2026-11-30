@@ -6,6 +6,8 @@
 use std::path::Path;
 
 const MAX_OCR_SIDE: u32 = 2400;
+const MAX_OCR_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OCR_SOURCE_PIXELS: u64 = 9_000_000;
 
 /// Lê o texto de uma imagem em disco. Retorna `None` quando não há texto.
 #[allow(dead_code)]
@@ -22,6 +24,20 @@ pub fn image_text(path: &Path) -> Option<String> {
 /// clipboard em claro no disco por alguns instantes (e para sempre após um
 /// crash no meio do OCR).
 pub fn image_text_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > MAX_OCR_SOURCE_BYTES {
+        return None;
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !(w as u64)
+        .checked_mul(h as u64)
+        .is_some_and(|pixels| pixels > 0 && pixels <= MAX_OCR_SOURCE_PIXELS)
+    {
+        return None;
+    }
     init_apartment();
     let img = image::load_from_memory(bytes).ok()?;
     let scaled = img.resize(
@@ -113,7 +129,11 @@ fn motor() -> Option<windows::Media::Ocr::OcrEngine> {
         }
         // O do sistema vem primeiro na lista; qualquer um serve, mas este é o
         // que acerta acentos do idioma da máquina.
-        if l.LanguageTag().map(|t| t.to_string_lossy()).unwrap_or_default().starts_with("pt") {
+        if l.LanguageTag()
+            .map(|t| t.to_string_lossy())
+            .unwrap_or_default()
+            .starts_with("pt")
+        {
             escolhido = Some(l);
             break;
         }

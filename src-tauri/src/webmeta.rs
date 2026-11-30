@@ -27,6 +27,13 @@ static RESPOSTA: Mutex<Option<String>> = Mutex::new(None);
 /// Uma janela escondida por vez: duas ao mesmo tempo brigam por memória e foco.
 static OCUPADO: AtomicBool = AtomicBool::new(false);
 
+struct OcupadoGuard;
+impl Drop for OcupadoGuard {
+    fn drop(&mut self) {
+        OCUPADO.store(false, Ordering::SeqCst);
+    }
+}
+
 const ESPERA_MAX: u32 = 60; // 60 * 150 ms = 9 s
 const PASSO_MS: u64 = 150;
 
@@ -99,6 +106,7 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
     if OCUPADO.swap(true, Ordering::SeqCst) {
         return None;
     }
+    let _ocupado = OcupadoGuard;
     *RESPOSTA.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let rotulo = format!(
         "webmeta-{}",
@@ -113,9 +121,24 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
     // aparece. O resto (esperar o desafio da Cloudflare) fica na thread de
     // trabalho, senão a interface congelaria por segundos.
     let (envio, recebe) = std::sync::mpsc::channel::<Result<WebviewWindow, String>>();
+    // Mutex sincroniza a decisão de cancelar com o envio do handle. Um atomic
+    // sozinho deixaria uma janela de corrida entre "não cancelado" e send().
+    let cancelada = std::sync::Arc::new(Mutex::new(false));
+    let cancelada_ui = cancelada.clone();
     let app_janela = app.clone();
     let rot_janela = rotulo.clone();
     let pedido = app.run_on_main_thread(move || {
+        if *cancelada_ui.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = envio.send(Err("pedido de webmeta cancelado".into()));
+            return;
+        }
+        // A janela principal pode ter reaparecido entre a checagem do comando
+        // e este callback enfileirado. Não crie um segundo WebView2 nesse caso:
+        // `build()` é trabalho caro no event loop do Windows.
+        if crate::visible_now(&app_janela) {
+            let _ = envio.send(Err("janela principal voltou a ficar visivel".into()));
+            return;
+        }
         let mut construtor =
             WebviewWindowBuilder::new(&app_janela, &rot_janela, WebviewUrl::External(alvo))
                 .visible(false)
@@ -129,6 +152,16 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
             construtor = construtor.additional_browser_args(&extra);
         }
         let r = construtor.build().map_err(|e| e.to_string());
+        // O worker pode ter desistido enquanto o WebView2 era criado. Nesse
+        // caso, nunca deixe uma janela invisível órfã na sessão.
+        let cancelada = cancelada_ui.lock().unwrap_or_else(|e| e.into_inner());
+        if *cancelada {
+            if let Ok(w) = r {
+                let _ = w.destroy();
+            }
+            let _ = envio.send(Err("pedido de webmeta cancelado".into()));
+            return;
+        }
         let _ = envio.send(r);
     });
     let janela = if pedido.is_err() {
@@ -141,8 +174,21 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
                 crate::log(&format!("webmeta: janela falhou: {e}"));
                 None
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 crate::log("webmeta: janela nao respondeu em 10 s");
+                let mut cancelada = cancelada.lock().unwrap_or_else(|e| e.into_inner());
+                *cancelada = true;
+                // Se o callback concluiu exatamente no limite do timeout, o
+                // handle já pode estar no canal. O lock garante que ele não
+                // será enviado depois desta checagem: nesse caso o callback
+                // observa o cancelamento e destrói a janela por conta própria.
+                if let Ok(Ok(w)) = recebe.try_recv() {
+                    let _ = w.destroy();
+                }
+                None
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                crate::log("webmeta: callback da janela foi encerrado");
                 None
             }
         }
@@ -173,9 +219,11 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
     if achado.is_none() {
         crate::log(&format!(
             "webmeta: sem resposta depois de {n_passos} passos (titulo {:?})",
-            janela.as_ref().map(|j| j.title().unwrap_or_default()).unwrap_or_default()
+            janela
+                .as_ref()
+                .map(|j| j.title().unwrap_or_default())
+                .unwrap_or_default()
         ));
     }
-    OCUPADO.store(false, Ordering::SeqCst);
     achado.and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
 }

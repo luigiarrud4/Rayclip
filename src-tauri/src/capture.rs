@@ -1,6 +1,6 @@
 //! Reading/writing the Windows clipboard and turning it into `Entry` records.
 
-use crate::store::{Entry, Store};
+use crate::store::Entry;
 use clipboard_win::{formats, Clipboard, Getter, Setter};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -91,8 +91,12 @@ fn is_sensitive() -> bool {
         // CanIncludeInClipboardHistory = 0 → o próprio app pediu para não guardar.
         let f = code("CanIncludeInClipboardHistory");
         if f != 0 && IsClipboardFormatAvailable(f) != 0 {
+            let size = clipboard_win::raw::size(f).map(|n| n.get());
             let mut buf: Vec<u8> = Vec::new();
-            if formats::RawData(f).read_clipboard(&mut buf).is_ok() && buf.len() >= 4 {
+            if size.is_some_and(|n| (4..=16).contains(&n))
+                && formats::RawData(f).read_clipboard(&mut buf).is_ok()
+                && buf.len() >= 4
+            {
                 let v = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
                 if v == 0 {
                     return true;
@@ -131,15 +135,24 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
     }
 
     let mut files: Vec<String> = Vec::new();
-    if formats::FileList.read_clipboard(&mut files).is_ok() && !files.is_empty() {
+    let file_list_size = clipboard_win::raw::size(15).map(|n| n.get()); // CF_HDROP
+    if file_list_size.is_some_and(|size| size > 0 && size <= MAX_FILE_LIST_BYTES)
+        && formats::FileList.read_clipboard(&mut files).is_ok()
+        && !files.is_empty()
+    {
         return Some(Captured::Files(files));
+    }
+    if file_list_size.is_some_and(|size| size > MAX_FILE_LIST_BYTES) {
+        crate::log("capture: lista de arquivos recusada (clipboard acima de 4 MiB)");
     }
 
     // GIF animado: alguns apps publicam o formato "GIF" cru no clipboard.
     for name in ["GIF", "image/gif"] {
         if let Some(fmt) = clipboard_win::raw::register_format(name) {
             let mut raw = Vec::new();
-            if formats::RawData(fmt.get()).read_clipboard(&mut raw).is_ok()
+            let size = clipboard_win::raw::size(fmt.get()).map(|n| n.get());
+            if size.is_some_and(|n| n >= 14 && n <= GIF_MAX as usize)
+                && formats::RawData(fmt.get()).read_clipboard(&mut raw).is_ok()
                 && raw.len() > 13
                 && &raw[..3] == b"GIF"
             {
@@ -148,20 +161,42 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
         }
     }
 
-    let mut bmp: Vec<u8> = Vec::new();
-    if formats::Bitmap.read_clipboard(&mut bmp).is_ok() && bmp.len() > 1024 {
-        return Some(Captured::Image(bmp));
+    if clipboard_bitmap_is_safe() {
+        let mut bmp: Vec<u8> = Vec::new();
+        if formats::Bitmap.read_clipboard(&mut bmp).is_ok()
+            && bmp.len() > 1024
+            && bmp.len() <= IMAGE_MAX
+        {
+            return Some(Captured::Image(bmp));
+        }
     }
 
+    let text_size = clipboard_win::raw::size(formats::CF_UNICODETEXT).map(|n| n.get());
+    if !text_size.is_some_and(|size| size > 0 && size <= MAX_CLIPBOARD_TEXT_BYTES) {
+        if text_size.is_some_and(|size| size > MAX_CLIPBOARD_TEXT_BYTES) {
+            crate::log("capture: texto recusado (clipboard acima de 8 MiB)");
+        }
+        return None;
+    }
     let mut text = String::new();
     if formats::Unicode.read_clipboard(&mut text).is_ok() {
         let trimmed = text.trim_end_matches(['\r', '\n', '\0']);
         if !trimmed.trim().is_empty() {
             let html = formats::Html::new().and_then(|f| {
+                if !clipboard_win::raw::size(f.code())
+                    .is_some_and(|size| size.get() <= MAX_RICH_TEXT_BYTES)
+                {
+                    return None;
+                }
                 let mut h = String::new();
                 f.read_clipboard(&mut h).ok().map(|_| h)
             });
             let rtf = clipboard_win::raw::register_format("Rich Text Format").and_then(|fmt| {
+                if !clipboard_win::raw::size(fmt.get())
+                    .is_some_and(|size| size.get() <= MAX_RICH_TEXT_BYTES)
+                {
+                    return None;
+                }
                 let mut buf = Vec::new();
                 formats::RawData(fmt.get())
                     .read_clipboard(&mut buf)
@@ -234,6 +269,72 @@ pub fn one_line(s: &str) -> String {
 /// Tamanho maximo de GIF lido do disco. Um GIF colado por engano nao pode
 /// encher o banco (o conteudo vai para o BLOB criptografado).
 const GIF_MAX: u64 = 20 * 1024 * 1024;
+const MAX_FILE_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RICH_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Limites contra imagens comprimidas/clipboard que expandem para vários GB
+/// ao decodificar. O renderer e o OCR também precisam manter memória previsível.
+const IMAGE_MAX: usize = 64 * 1024 * 1024;
+// Mantém imagens 4K (até 4096x2160) e limita o pico de memória dos vários
+// buffers temporários usados por decode, PNG, thumbnail e clipboard.
+const IMAGE_MAX_PIXELS: u64 = 9_000_000;
+
+fn dimensoes_de_imagem_validas(w: u32, h: u32) -> bool {
+    (w as u64)
+        .checked_mul(h as u64)
+        .is_some_and(|pixels| pixels > 0 && pixels <= IMAGE_MAX_PIXELS)
+}
+
+fn bitmap_clipboard_size_valid(w: i32, h: i32, planes: u16, bits_per_pixel: u16) -> bool {
+    let Some(height) = h.checked_abs() else {
+        return false;
+    };
+    if w <= 0 || height <= 0 || planes == 0 || bits_per_pixel == 0 {
+        return false;
+    }
+    let Some(pixels) = (w as u64).checked_mul(height as u64) else {
+        return false;
+    };
+    let Some(row_bits) = (w as u64).checked_mul(planes as u64 * bits_per_pixel as u64) else {
+        return false;
+    };
+    let Some(row_bytes) = row_bits.checked_add(31).map(|n| (n / 32) * 4) else {
+        return false;
+    };
+    let Some(bytes) = row_bytes.checked_mul(height as u64) else {
+        return false;
+    };
+    pixels <= IMAGE_MAX_PIXELS && bytes <= IMAGE_MAX as u64
+}
+
+/// CF_BITMAP é um HBITMAP, não um HGLOBAL. O getter de clipboard-win converte
+/// o bitmap inteiro para Vec antes de devolver; valide as dimensões GDI primeiro
+/// para impedir uma alocação enorme antes dos limites de `build_entry`.
+fn clipboard_bitmap_is_safe() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    unsafe {
+        let handle = GetClipboardData(2); // CF_BITMAP
+        if handle.is_null() {
+            return false;
+        }
+        let mut bitmap: BITMAP = std::mem::zeroed();
+        if GetObjectW(
+            handle,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bitmap as *mut _ as *mut core::ffi::c_void,
+        ) == 0
+        {
+            return false;
+        }
+        bitmap_clipboard_size_valid(
+            bitmap.bmWidth,
+            bitmap.bmHeight,
+            bitmap.bmPlanes,
+            bitmap.bmBitsPixel,
+        )
+    }
+}
 
 /// GIF copiado como ARQUIVO (CF_HDROP, do Explorador): lido em memoria e guardado
 /// animado — o mesmo tratamento do GIF que chega no formato de clipboard "GIF".
@@ -265,11 +366,14 @@ fn monta_gif(
     source_icon: Option<String>,
     now: i64,
 ) -> Option<Built> {
-    if raw.len() < 14 {
+    if raw.len() < 14 || raw.len() as u64 > GIF_MAX || !raw.starts_with(b"GIF8") {
         return None;
     }
     let w = u16::from_le_bytes([raw[6], raw[7]]) as u32;
     let h = u16::from_le_bytes([raw[8], raw[9]]) as u32;
+    if !dimensoes_de_imagem_validas(w, h) {
+        return None;
+    }
     let mut poster: Option<Vec<u8>> = None;
     if let Ok(frame) = image::load_from_memory(&raw) {
         let small = frame.resize(320, 320, image::imageops::FilterType::Triangle);
@@ -334,7 +438,6 @@ pub struct Built {
 
 pub fn build_entry(
     captured: Captured,
-    _store: &Store,
     source: Option<String>,
     source_icon: Option<String>,
 ) -> Option<Built> {
@@ -448,6 +551,22 @@ pub fn build_entry(
             monta_gif(raw, String::new(), vec![], source, source_icon, now)
         }
         Captured::Image(bmp) => {
+            if bmp.len() > IMAGE_MAX {
+                crate::log("capture: imagem recusada (bytes acima do limite)");
+                return None;
+            }
+            // Leia dimensões pelo cabeçalho antes de decodificar pixels. Uma
+            // imagem pequena/comprimida com dimensões absurdas podia expandir
+            // para gigabytes e congelar o processo por pressão de memória.
+            let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bmp))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()?;
+            if !dimensoes_de_imagem_validas(w, h) {
+                crate::log(&format!("capture: imagem recusada ({w}x{h})"));
+                return None;
+            }
             let img = image::load_from_memory(&bmp).ok()?;
             let (w, h) = (img.width(), img.height());
             let mut cursor = std::io::Cursor::new(Vec::new());
@@ -549,6 +668,26 @@ pub fn write_entry(entry: &Entry, image: Option<&[u8]>, plain_text: bool) -> Res
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn limita_dimensoes_antes_de_decodificar_gif() {
+        let mut raw = vec![0u8; 14];
+        raw[..4].copy_from_slice(b"GIF8");
+        raw[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+        raw[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(monta_gif(raw, String::new(), vec![], None, None, 0).is_none());
+        assert!(dimensoes_de_imagem_validas(3840, 2160));
+        assert!(!dimensoes_de_imagem_validas(65_535, 65_535));
+    }
+
+    #[test]
+    fn valida_bitmap_antes_de_pedir_ao_clipboard_win_para_alocar() {
+        assert!(bitmap_clipboard_size_valid(3840, 2160, 1, 32));
+        assert!(!bitmap_clipboard_size_valid(10_000, 10_000, 1, 32));
+        assert!(!bitmap_clipboard_size_valid(i32::MAX, 1, 1, 32));
+        assert!(!bitmap_clipboard_size_valid(100, 100, 0, 32));
+        assert!(!bitmap_clipboard_size_valid(100, 100, 1, 0));
+    }
 
     #[test]
     fn links() {

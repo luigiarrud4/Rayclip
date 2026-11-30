@@ -5,6 +5,7 @@
 //! `images/` do formato antigo são migrados na primeira abertura e apagados.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::sqlite::{Db, Val};
@@ -158,24 +159,26 @@ impl Store {
         let mut chave_erro: Option<String> = None;
         let db = match chave {
             Ok(key) => match Db::open(&db_path, &key) {
-            Ok(db) => {
-                if let Err(e) = db.exec(SCHEMA) {
-                    crate::log(&format!("db: schema falhou: {e}"));
+                Ok(db) => {
+                    if let Err(e) = db.exec(SCHEMA) {
+                        crate::log(&format!("db: schema falhou: {e}"));
+                    }
+                    // Banco de versão anterior: a coluna de ordem dos fixados entra
+                    // depois. `ALTER TABLE` falha com "duplicate column" quando ela
+                    // já existe e isso é esperado (por isso o erro é ignorado).
+                    let _ = db.exec(
+                        "ALTER TABLE entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;",
+                    );
+                    // `secure_delete` zera o conteúdo apagado (sem "lixo" recuperável).
+                    let _ = db.exec("PRAGMA secure_delete = ON;");
+                    let _ = db.exec("PRAGMA journal_mode = DELETE;");
+                    let _ = db.exec("PRAGMA synchronous = NORMAL;");
+                    Some(db)
                 }
-                // Banco de versão anterior: a coluna de ordem dos fixados entra
-                // depois. `ALTER TABLE` falha com "duplicate column" quando ela
-                // já existe e isso é esperado (por isso o erro é ignorado).
-                let _ = db.exec("ALTER TABLE entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;");
-                // `secure_delete` zera o conteúdo apagado (sem "lixo" recuperável).
-                let _ = db.exec("PRAGMA secure_delete = ON;");
-                let _ = db.exec("PRAGMA journal_mode = DELETE;");
-                let _ = db.exec("PRAGMA synchronous = NORMAL;");
-                Some(db)
-            }
-            Err(e) => {
-                crate::log(&format!("db: nao abriu ({e}) - seguindo so em memoria"));
-                None
-            }
+                Err(e) => {
+                    crate::log(&format!("db: nao abriu ({e}) - seguindo so em memoria"));
+                    None
+                }
             },
             Err(motivo) => {
                 crate::log(&format!("db: sem chave ({motivo}) - somente memoria"));
@@ -323,22 +326,101 @@ impl Store {
 
     /// Fixa/desfixa uma entrada. Quem é fixado agora vai para o **topo** do
     /// grupo fixado (ordem 0), como no Raycast.
-    pub fn toggle_pin(&mut self, id: &str) -> Option<bool> {
-        let now_pinned = {
-            let e = self.entries.iter_mut().find(|e| e.id == id)?;
-            e.pinned = !e.pinned;
-            e.pin_order = if e.pinned { i64::MIN } else { 0 };
-            e.pinned
+    pub fn toggle_pin(&mut self, id: &str) -> Result<Option<bool>, String> {
+        let Some(now_pinned) = self.entries.iter().find(|e| e.id == id).map(|e| !e.pinned) else {
+            return Ok(None);
         };
-        self.renumber_pins(if now_pinned { Some(id) } else { None });
-        Some(now_pinned)
+        self.set_pinned_many(&[id.to_string()], now_pinned)?;
+        Ok(Some(now_pinned))
+    }
+
+    /// Fixa ou desafixa várias entradas de uma vez. Novas entradas fixadas
+    /// entram no topo na mesma ordem em que foram selecionadas.
+    pub fn set_pinned_many(&mut self, ids: &[String], pinned: bool) -> Result<(), String> {
+        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut updates: HashMap<String, Entry> = HashMap::new();
+        for entry in &self.entries {
+            if wanted.contains(entry.id.as_str()) && entry.pinned != pinned {
+                let mut updated = entry.clone();
+                updated.pinned = pinned;
+                updated.pin_order = if pinned { i64::MIN } else { 0 };
+                updates.insert(updated.id.clone(), updated);
+            }
+        }
+
+        let mut order = Vec::new();
+        if pinned {
+            let mut seen: HashSet<String> = HashSet::new();
+            for id in ids {
+                let is_pinned = updates
+                    .get(id)
+                    .map(|e| e.pinned)
+                    .or_else(|| self.entries.iter().find(|e| e.id == *id).map(|e| e.pinned))
+                    .unwrap_or(false);
+                if is_pinned && seen.insert(id.clone()) {
+                    order.push(id.clone());
+                }
+            }
+            order.extend(
+                self.pinned_ids()
+                    .into_iter()
+                    .filter(|id| !wanted.contains(id.as_str()) && seen.insert(id.clone())),
+            );
+        } else {
+            order = self
+                .pinned_ids()
+                .into_iter()
+                .filter(|id| !wanted.contains(id.as_str()))
+                .collect();
+        }
+
+        for (index, id) in order.iter().enumerate() {
+            let current_order = updates.get(id).map(|e| e.pin_order).or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|e| e.id == *id)
+                    .map(|e| e.pin_order)
+            });
+            if current_order != Some(index as i64) {
+                let mut updated = updates
+                    .get(id)
+                    .cloned()
+                    .or_else(|| self.entries.iter().find(|e| e.id == *id).cloned());
+                if let Some(ref mut entry) = updated {
+                    entry.pin_order = index as i64;
+                    updates.insert(id.clone(), entry.clone());
+                }
+            }
+        }
+
+        // Persiste todo o lote em uma única transação antes de publicar a nova
+        // visão em memória. Falha de disco/SQL não deixa UI e banco divergentes.
+        if let Some(db) = self.db.as_ref() {
+            db.exec("BEGIN IMMEDIATE;")?;
+            for entry in updates.values() {
+                if let Err(error) = Self::upsert_checked(db, entry) {
+                    let _ = db.exec("ROLLBACK;");
+                    return Err(error);
+                }
+            }
+            if let Err(error) = db.exec("COMMIT;") {
+                let _ = db.exec("ROLLBACK;");
+                return Err(error);
+            }
+        }
+        for (id, updated) in updates {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                *entry = updated;
+            }
+        }
+        Ok(())
     }
 
     /// Sobe/desce uma entrada fixada dentro do grupo "Fixados".
-    pub fn move_pinned(&mut self, id: &str, up: bool) -> bool {
+    pub fn move_pinned(&mut self, id: &str, up: bool) -> Result<bool, String> {
         let mut order = self.pinned_ids();
         let Some(pos) = order.iter().position(|x| x == id) else {
-            return false;
+            return Ok(false);
         };
         let target = if up {
             pos.checked_sub(1)
@@ -347,10 +429,41 @@ impl Store {
         } else {
             None
         };
-        let Some(target) = target else { return false };
+        let Some(target) = target else {
+            return Ok(false);
+        };
         order.swap(pos, target);
-        self.write_pin_order(&order);
-        true
+        let updates: Vec<Entry> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let current = self.entries.iter().find(|entry| entry.id == *id)?;
+                (current.pin_order != index as i64).then(|| {
+                    let mut updated = current.clone();
+                    updated.pin_order = index as i64;
+                    updated
+                })
+            })
+            .collect();
+        if let Some(db) = self.db.as_ref() {
+            db.exec("BEGIN IMMEDIATE;")?;
+            for entry in &updates {
+                if let Err(error) = Self::upsert_checked(db, entry) {
+                    let _ = db.exec("ROLLBACK;");
+                    return Err(error);
+                }
+            }
+            if let Err(error) = db.exec("COMMIT;") {
+                let _ = db.exec("ROLLBACK;");
+                return Err(error);
+            }
+        }
+        for updated in updates {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == updated.id) {
+                *entry = updated;
+            }
+        }
+        Ok(true)
     }
 
     /// Ids fixados na ordem exibida (pin_order; empate = mais recente antes).
@@ -363,34 +476,6 @@ impl Store {
             .collect();
         rows.sort_by(|a, b| a.1.cmp(&b.1).then(b.0.created_at.cmp(&a.0.created_at)));
         rows.into_iter().map(|(e, _)| e.id.clone()).collect()
-    }
-
-    fn write_pin_order(&mut self, order: &[String]) {
-        for (i, id) in order.iter().enumerate() {
-            let want = i as i64;
-            let snap = match self.entries.iter_mut().find(|e| &e.id == id) {
-                Some(e) if e.pin_order != want => {
-                    e.pin_order = want;
-                    Some(e.clone())
-                }
-                _ => None,
-            };
-            if let Some(e) = snap {
-                self.touch(&e);
-            }
-        }
-    }
-
-    /// Renumera os fixados de 0..n-1. `top` (quando existe) vira a posição 0.
-    fn renumber_pins(&mut self, top: Option<&str>) {
-        let mut order = self.pinned_ids();
-        if let Some(top) = top {
-            if let Some(pos) = order.iter().position(|x| x == top) {
-                let t = order.remove(pos);
-                order.insert(0, t);
-            }
-        }
-        self.write_pin_order(&order);
     }
 
     pub fn get(&self, id: &str) -> Option<&Entry> {
@@ -462,6 +547,12 @@ impl Store {
 
     fn upsert(&self, e: &Entry) {
         let Some(db) = self.db.as_ref() else { return };
+        if let Err(err) = Self::upsert_checked(db, e) {
+            crate::log(&format!("db: upsert {} falhou: {err}", e.id));
+        }
+    }
+
+    fn upsert_checked(db: &Db, e: &Entry) -> Result<(), String> {
         let paths = serde_json::to_string(&e.paths).unwrap_or_else(|_| "[]".into());
         let link = e.link.as_ref().and_then(|l| serde_json::to_string(l).ok());
         let params = [
@@ -487,9 +578,7 @@ impl Store {
             Val::from(e.pin_order),
             Val::from(e.hash.as_str()),
         ];
-        if let Err(err) = db.run(UPSERT, &params) {
-            crate::log(&format!("db: upsert {} falhou: {err}", e.id));
-        }
+        db.run(UPSERT, &params).map(|_| ())
     }
 
     fn delete_row(&self, id: &str) {
@@ -818,23 +907,131 @@ mod tests {
             ..Store::default()
         };
 
-        s.toggle_pin("a");
-        s.toggle_pin("c");
+        s.toggle_pin("a").unwrap();
+        s.toggle_pin("c").unwrap();
         // O último fixado vai para o topo do grupo.
         assert_eq!(s.pinned_ids(), vec!["c".to_string(), "a".to_string()]);
 
-        assert!(s.move_pinned("a", true));
+        assert!(s.move_pinned("a", true).unwrap());
         assert_eq!(s.pinned_ids(), vec!["a".to_string(), "c".to_string()]);
         // Já está no topo: não mexe.
-        assert!(!s.move_pinned("a", true));
-        assert!(s.move_pinned("a", false));
+        assert!(!s.move_pinned("a", true).unwrap());
+        assert!(s.move_pinned("a", false).unwrap());
         assert_eq!(s.pinned_ids(), vec!["c".to_string(), "a".to_string()]);
         // Entrada não fixada não entra na ordem.
-        assert!(!s.move_pinned("b", true));
+        assert!(!s.move_pinned("b", true).unwrap());
 
         // Desfixar tira do grupo.
-        s.toggle_pin("c");
+        s.toggle_pin("c").unwrap();
         assert_eq!(s.pinned_ids(), vec!["a".to_string()]);
         assert_eq!(s.entries.iter().find(|e| e.id == "c").unwrap().pin_order, 0);
+    }
+
+    #[test]
+    fn fixar_e_desafixar_varias_preserva_ordem_e_outros_fixados() {
+        let mut s = Store {
+            entries: vec![entry("a", 3), entry("b", 2), entry("c", 1)],
+            ..Store::default()
+        };
+        s.toggle_pin("b").unwrap();
+
+        s.set_pinned_many(&["a".into(), "c".into()], true).unwrap();
+        assert_eq!(s.pinned_ids(), vec!["a", "c", "b"]);
+
+        s.set_pinned_many(&["a".into(), "c".into()], false).unwrap();
+        assert_eq!(s.pinned_ids(), vec!["b"]);
+        assert!(!s.entries.iter().find(|e| e.id == "a").unwrap().pinned);
+        assert!(!s.entries.iter().find(|e| e.id == "c").unwrap().pinned);
+    }
+
+    #[test]
+    fn selecao_mista_fixa_todos_e_so_desafixa_quando_todos_estao_fixados() {
+        let mut s = Store {
+            entries: vec![entry("a", 3), entry("b", 2), entry("c", 1)],
+            ..Store::default()
+        };
+        s.toggle_pin("b").unwrap();
+
+        // Seleção mista: a ação Pin torna o conjunto inteiro fixado.
+        s.set_pinned_many(&["a".into(), "b".into(), "c".into()], true)
+            .unwrap();
+        assert!(s.entries.iter().all(|entry| entry.pinned));
+        assert_eq!(s.pinned_ids(), vec!["a", "b", "c"]);
+
+        // Repetir Pin é idempotente e não duplica/reordena IDs.
+        s.set_pinned_many(&["a".into(), "a".into(), "b".into()], true)
+            .unwrap();
+        assert_eq!(s.pinned_ids(), vec!["a", "b", "c"]);
+
+        // Unpin explícito só afeta o lote informado.
+        s.set_pinned_many(&["a".into(), "c".into()], false).unwrap();
+        assert_eq!(s.pinned_ids(), vec!["b"]);
+    }
+
+    #[test]
+    fn pin_em_lote_persiste_atomicamente_e_reverte_memoria_em_falha() {
+        let dir = std::env::temp_dir().join(format!("rayclip_pin_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("pins.db"), &[7u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        let mut store = Store {
+            entries: vec![entry("a", 3), entry("b", 2), entry("c", 1)],
+            db: Some(db),
+            dir: dir.clone(),
+            encrypted: true,
+            ..Store::default()
+        };
+        for e in &store.entries {
+            store.upsert(e);
+        }
+
+        store
+            .set_pinned_many(&["a".into(), "c".into()], true)
+            .unwrap();
+        assert_eq!(store.pinned_ids(), vec!["a", "c"]);
+        let persisted = read_all(store.db.as_ref().unwrap());
+        assert!(persisted.iter().find(|e| e.id == "a").unwrap().pinned);
+        assert!(persisted.iter().find(|e| e.id == "c").unwrap().pinned);
+
+        store
+            .db
+            .as_ref()
+            .unwrap()
+            .exec(
+                "CREATE TRIGGER reject_pin BEFORE UPDATE OF pinned ON entries \
+             BEGIN SELECT RAISE(ABORT, 'forced pin failure'); END;",
+            )
+            .unwrap();
+        assert!(store.set_pinned_many(&["b".into()], true).is_err());
+        assert!(!store.entries.iter().find(|e| e.id == "b").unwrap().pinned);
+        let persisted = read_all(store.db.as_ref().unwrap());
+        assert!(!persisted.iter().find(|e| e.id == "b").unwrap().pinned);
+        assert!(persisted.iter().find(|e| e.id == "a").unwrap().pinned);
+        assert!(persisted.iter().find(|e| e.id == "c").unwrap().pinned);
+
+        store
+            .db
+            .as_ref()
+            .unwrap()
+            .exec(
+                "CREATE TRIGGER reject_pin_order BEFORE UPDATE OF pin_order ON entries \
+             BEGIN SELECT RAISE(ABORT, 'forced order failure'); END;",
+            )
+            .unwrap();
+        assert!(store.move_pinned("a", false).is_err());
+        assert_eq!(store.pinned_ids(), vec!["a", "c"]);
+        let persisted = read_all(store.db.as_ref().unwrap());
+        assert_eq!(
+            persisted
+                .iter()
+                .filter(|e| e.pinned)
+                .map(|e| (e.id.as_str(), e.pin_order))
+                .collect::<Vec<_>>(),
+            vec![("a", 0), ("c", 1)]
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

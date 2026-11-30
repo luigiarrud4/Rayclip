@@ -2743,6 +2743,7 @@ dependencies = [
  "tauri-plugin-drag",
  "tauri-plugin-global-shortcut",
  "ureq",
+ "url",
  "uuid",
  "webview2-com",
  "windows 0.62.2",

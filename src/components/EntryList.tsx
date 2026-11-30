@@ -32,6 +32,10 @@ type Arrasto = {
   link: boolean;
 };
 
+// Hover e mousedown podem coincidir; não peça nem decodifique o mesmo payload
+// duas vezes enquanto o primeiro invoke/fetch ainda está em voo.
+const payloadLoading = new Set<string>();
+
 /**
  * `true` enquanto um arrasto está em curso. A lista não pode ser re-renderizada
  * nesse momento: a linha sob o cursor pode mudar de identidade e o Chromium
@@ -55,19 +59,49 @@ function payloadCache() {
  * tem que ser desligado antes de o Chromium resolver iniciar o arrasto dele).
  */
 let _caminhos: Map<string, string[]> | null = null;
+const caminhosPendentes = new Map<string, Promise<string[]>>();
+const CAMINHOS_CACHE_MAX = 256;
 function caminhosCache() {
   if (!_caminhos) _caminhos = new Map();
   return _caminhos;
 }
 
-function buscarCaminhos(id: string) {
-  if (caminhosCache().has(id)) return;
-  void api
-    .dragFiles(id)
-    .then((c) => {
-      if (c.length) caminhosCache().set(id, c);
+function obterCaminhos(id: string): string[] | undefined {
+  const cache = caminhosCache();
+  const paths = cache.get(id);
+  if (paths) {
+    // Map preserva ordem de inserção: mover a leitura para o fim transforma
+    // a remoção do primeiro elemento em LRU real, não apenas FIFO.
+    cache.delete(id);
+    cache.set(id, paths);
+  }
+  return paths;
+}
+
+function guardarCaminhos(id: string, paths: string[]) {
+  const cache = caminhosCache();
+  cache.delete(id);
+  cache.set(id, paths);
+  while (cache.size > CAMINHOS_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function carregarCaminhos(id: string): Promise<string[]> {
+  const cached = obterCaminhos(id);
+  if (cached) return Promise.resolve(cached);
+  const pending = caminhosPendentes.get(id);
+  if (pending) return pending;
+  const request = api.dragFiles(id)
+    .then((paths) => {
+      if (paths.length) guardarCaminhos(id, paths);
+      return paths;
     })
-    .catch(() => {});
+    .finally(() => caminhosPendentes.delete(id));
+  caminhosPendentes.set(id, request);
+  return request;
 }
 
 /**
@@ -80,12 +114,10 @@ function buscarCaminhos(id: string) {
  * zip grande.
  */
 function prefetchArrasto(id: string, semArquivo: () => void) {
-  if (caminhosCache().has(id)) return;
-  void api
-    .dragFiles(id)
+  if (obterCaminhos(id)) return;
+  void carregarCaminhos(id)
     .then((c) => {
-      if (c.length) caminhosCache().set(id, c);
-      else semArquivo();
+      if (!c.length) semArquivo();
     })
     .catch(semArquivo);
 }
@@ -122,12 +154,11 @@ async function arrastarArquivo(id: string) {
   if (_arrastando) return;
   // Gesto rápido: o caminho pode não ter vindo no hover. Buscar aqui mesmo
   // (é só `is_file`, sem ler byte nenhum).
-  let caminhos = caminhosCache().get(id);
+  let caminhos = obterCaminhos(id);
   if (!caminhos?.length) {
     try {
-      const c = await api.dragFiles(id);
+      const c = await carregarCaminhos(id);
       if (c.length) {
-        caminhosCache().set(id, c);
         caminhos = c;
       }
     } catch (e) {
@@ -156,12 +187,14 @@ async function arrastarArquivo(id: string) {
   }
 }
 
-/** base64 → `blob:` URL do mesmo conteúdo. */
-function blobUrl(base64: string, mime: string): string {
-  const bin = atob(base64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
-  return URL.createObjectURL(new Blob([bytes], { type: mime }));
+/** base64 → `blob:` sem decodificar byte a byte no thread do renderer. */
+async function blobUrl(base64: string, mime: string): Promise<string> {
+  // `atob` + loop de cópia é síncrono e bloqueia o JS por dezenas/centenas de
+  // ms em payloads grandes. Deixa o Chromium decodificar a data URL no pipeline
+  // de recursos e só cria a URL local depois que o Blob estiver pronto.
+  const response = await fetch(`data:${mime};base64,${base64}`);
+  if (!response.ok) throw new Error("could not decode drag payload");
+  return URL.createObjectURL(await response.blob());
 }
 
 /** Miniatura da linha: poster estático para GIF (não anima na lista). */
@@ -216,6 +249,12 @@ function EntryRow({
   // Hover parado por 250 ms adianta o payload (inclusive de arquivos do disco)
   // sem ler 30 MB cada vez que o mouse atravessa a lista.
   const espera = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (espera.current !== null) window.clearTimeout(espera.current);
+    },
+    []
+  );
   const aoEntrar = () => {
     onHover();
     if (espera.current !== null) window.clearTimeout(espera.current);
@@ -234,10 +273,11 @@ function EntryRow({
 
   const buscarPayload = () => {
     const cache = payloadCache();
-    if (cache.has(entry.id)) return;
+    if (cache.has(entry.id) || payloadLoading.has(entry.id)) return;
+    payloadLoading.add(entry.id);
     void api
       .dragPayload(entry.id)
-      .then((p) => {
+    .then(async (p) => {
         const c = payloadCache();
         // Alguns poucos por vez: cada payload de imagem são centenas de KB.
         if (c.size > 6) {
@@ -245,15 +285,17 @@ function EntryRow({
           URL.revokeObjectURL(c.get(velho)?.url ?? "");
           c.delete(velho);
         }
-        c.set(entry.id, {
+      const url = await blobUrl(p.data, p.mime);
+      c.set(entry.id, {
           name: p.name,
           mime: p.mime,
-          url: blobUrl(p.data, p.mime),
+        url,
           text: p.text,
           link: p.link,
         });
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => payloadLoading.delete(entry.id));
   };
 
   return (
@@ -453,12 +495,15 @@ export function EntryList({
   t: T;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const onNearEndRef = useRef(onNearEnd);
+  onNearEndRef.current = onNearEnd;
   const [scrollTop, setScrollTop] = useState(0);
   const [viewH, setViewH] = useState(480);
 
   // Lista "achatada" com alturas fixas: permite renderizar só o que aparece.
   const items = useMemo(() => {
     const out: { label?: string; entry?: Entry; top: number; h: number }[] = [];
+    const byId = new Map<string, { label?: string; entry?: Entry; top: number; h: number }>();
     let y = 0;
     for (const bucket of buckets) {
       // Bloco sem rótulo = resultado de busca, que vem em ordem de relevância.
@@ -467,11 +512,13 @@ export function EntryList({
         y += LABEL_H;
       }
       for (const entry of bucket.entries) {
-        out.push({ entry, top: y, h: ROW_H });
+        const row = { entry, top: y, h: ROW_H };
+        out.push(row);
+        byId.set(entry.id, row);
         y += ROW_H;
       }
     }
-    return { rows: out, height: y };
+    return { rows: out, byId, height: y };
   }, [buckets]);
 
   // O container `.vlist` só existe quando há entradas, então religamos o
@@ -484,10 +531,10 @@ export function EntryList({
       // Faltando 3 telas de rolagem para o fim: pede mais. O `loadMore` do App
       // ignora o pedido se não houver mais nada ou se já estiver carregando.
       if (
-        onNearEnd &&
+        onNearEndRef.current &&
         el.scrollTop + el.clientHeight >= el.scrollHeight - el.clientHeight * 3
       ) {
-        onNearEnd();
+        onNearEndRef.current();
       }
     };
     el.addEventListener("scroll", onScroll, { passive: true });
@@ -499,13 +546,13 @@ export function EntryList({
       el.removeEventListener("scroll", onScroll);
       ro.disconnect();
     };
-  }, [hasEntries, onNearEnd]);
+  }, [hasEntries]);
 
   // Mantém o item selecionado visível sem renderizar o histórico inteiro.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !selectedId) return;
-    const row = items.rows.find((r) => r.entry?.id === selectedId);
+    const row = items.byId.get(selectedId);
     if (!row) return;
     const top = el.scrollTop;
     const bottom = top + el.clientHeight;
@@ -538,7 +585,21 @@ export function EntryList({
 
   const start = Math.max(0, scrollTop - viewH * OVERSCAN);
   const end = scrollTop + viewH * (1 + OVERSCAN);
-  const visible = items.rows.filter((r) => r.top + r.h >= start && r.top <= end);
+  // `rows` já está ordenado por `top`. Filtrar com Array.filter percorria
+  // milhares de entradas em TODO evento de scroll, anulando parte do ganho da
+  // virtualização. Busca binária encontra a primeira linha visível; daqui em
+  // diante só percorremos as poucas linhas dentro da janela + overscan.
+  let lo = 0;
+  let hi = items.rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (items.rows[mid].top + items.rows[mid].h < start) lo = mid + 1;
+    else hi = mid;
+  }
+  const visible = [];
+  for (let i = lo; i < items.rows.length && items.rows[i].top <= end; i += 1) {
+    visible.push(items.rows[i]);
+  }
 
   return (
     <div className="vlist" ref={scrollRef}>

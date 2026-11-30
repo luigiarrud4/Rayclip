@@ -10,6 +10,7 @@ import { SaveManyDialog } from "./components/SaveManyDialog";
 import { ImageViewer } from "./components/ImageViewer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { EditContentDialog } from "./components/EditContentDialog";
+import { YoutubeDownloadDialog } from "./components/YoutubeDownloadDialog";
 import * as api from "./api";
 import { groupEntries, matchedOnlyInOcr, mediaUrl, youtubeEmbed, youtubeId } from "./lib/format";
 import { DEFAULT_IN_APP_KEYS } from "./lib/types";
@@ -78,6 +79,7 @@ export default function App() {
   /** Release mais nova encontrada (aviso no rodapé + seção Updates). */
   const [release, setRelease] = useState<UpdateInfo | null>(null);
   const [saveManyOpen, setSaveManyOpen] = useState(false);
+  const [youtubeDownloadOpen, setYoutubeDownloadOpen] = useState(false);
   // Visualizador grande da imagem selecionada (Espaço / clique na prévia).
   const [viewerEntry, setViewerEntry] = useState<Entry | null>(null);
   // "Armado" = o scroll sobre a prévia dá zoom (só depois de clicar na imagem).
@@ -89,6 +91,10 @@ export default function App() {
     setZoomArmed(false);
   }, [selectedId]);
   const [selection, setSelection] = useState<string[]>([]);
+  // Serializa mutações de pin no renderer. O backend também serializa pelo
+  // mutex do Store, mas sem isto dois cliques rápidos poderiam calcular o
+  // estado desejado a partir do mesmo snapshot antigo.
+  const pinMutationBusy = useRef(false);
   const [fmtOpen, setFmtOpen] = useState(false);
   /** Submenus do painel de ações: "Copy Color as…" e "Delete Recent Entries…". */
   const [colorOpen, setColorOpen] = useState(false);
@@ -129,6 +135,7 @@ export default function App() {
   // **estável** para não recriar o efeito de montagem a cada clique (§8.47).
   const selecionadoRef = useRef<string | null>(null);
   selecionadoRef.current = selectedId;
+  const refreshSeq = useRef(0);
 
   /**
    * Carrega a primeira página da busca atual.
@@ -143,20 +150,34 @@ export default function App() {
       // o Chromium cancela o arrasto. A lista volta a atualizar no próximo
       // refresh (o arrasto dura menos de um segundo).
       if (arrastandoAgora()) return;
+      const seq = ++refreshSeq.current;
       const { query: q, filter: f } = consulta.current;
       const sel = selecionadoRef.current;
-      const page = await api.searchEntries(q, f, 0, PAGE);
-      let items = page.items;
+      const paginaAtual = await api.searchEntries(q, f, 0, PAGE);
+      // Uma busca mais nova pode terminar antes desta (teclas rápidas ou
+      // eventos do clipboard). Resposta velha nunca pode sobrescrever a atual.
+      if (
+        seq !== refreshSeq.current ||
+        consulta.current.query !== q ||
+        consulta.current.filter !== f
+      ) return;
+      const itemsInicial = paginaAtual.items;
+      let items = itemsInicial;
       if (keepSelection && sel && !items.some((e) => e.id === sel)) {
-        for (let i = 1; i < 3 && items.length < page.total; i++) {
+        for (let i = 1; i < 3 && items.length < paginaAtual.total; i++) {
           const next = await api.searchEntries(q, f, i * PAGE, PAGE);
+          if (
+            seq !== refreshSeq.current ||
+            consulta.current.query !== q ||
+            consulta.current.filter !== f
+          ) return;
           if (next.items.length === 0) break;
           items = [...items, ...next.items];
           if (items.some((e) => e.id === sel)) break;
         }
       }
       setEntries(items);
-      setTotal(page.total);
+      setTotal(paginaAtual.total);
       setSelectedId((cur) =>
         keepSelection && cur && items.some((e) => e.id === cur) ? cur : items[0]?.id ?? null
       );
@@ -174,12 +195,27 @@ export default function App() {
     carregando.current = true;
     try {
       const { query: q, filter: f } = consulta.current;
-      const page = await api.searchEntries(q, f, entries.length, PAGE);
+      const offset = entries.length;
+      const seq = refreshSeq.current;
+      const page = await api.searchEntries(q, f, offset, PAGE);
+      // O filtro pode mudar enquanto o invoke está em voo; não anexe a página
+      // anterior ao conjunto novo nem aceite offset que já ficou obsoleto.
+      if (
+        seq !== refreshSeq.current ||
+        consulta.current.query !== q ||
+        consulta.current.filter !== f ||
+        entries.length !== offset
+      ) return;
       setEntries((cur) => {
         const tem = new Set(cur.map((e) => e.id));
         return [...cur, ...page.items.filter((e) => !tem.has(e.id))];
       });
       setTotal(page.total);
+    } catch (e) {
+      // O callback de scroll é disparado sem await. Tratar a falha aqui evita
+      // uma Promise rejeitada sem handler e permite nova tentativa no próximo
+      // evento de rolagem.
+      console.warn("rayclip: could not load the next entries page:", e);
     } finally {
       carregando.current = false;
     }
@@ -307,6 +343,17 @@ export default function App() {
         .filter((e): e is Entry => !!e),
     [selection, entries]
   );
+
+  // Uma nova busca/refresh substitui a página carregada. Não mantenha IDs de
+  // páginas antigas na multisseleção: isso faria pin/unpin agir em itens que já
+  // não estão visíveis e poderia inferir o sentido da ação com seleção vazia.
+  useEffect(() => {
+    const loaded = new Set(entries.map((entry) => entry.id));
+    setSelection((current) => {
+      const next = current.filter((id) => loaded.has(id));
+      return next.length === current.length ? current : next;
+    });
+  }, [entries]);
 
   /** Botão direito numa entrada abre o painel de ações (como no Raycast). */
   const openActionsFor = useCallback((id: string) => {
@@ -693,6 +740,72 @@ export default function App() {
     [flash, report, t]
   );
 
+  const mutatePins = useCallback(async (ids: string[], pinned: boolean) => {
+    if (pinMutationBusy.current) return;
+    const uniqueIds = [...new Set(ids)];
+    if (!uniqueIds.length) return;
+    const snapshots = new Map(
+      entries.filter((entry) => uniqueIds.includes(entry.id)).map((entry) => [entry.id, entry.pinned])
+    );
+    if (snapshots.size !== uniqueIds.length) return;
+    pinMutationBusy.current = true;
+    // Atualização otimista: o ícone de pin muda imediatamente, sem esperar o
+    // invoke e a consulta completa do histórico. Falha do SQLite faz rollback.
+    setEntries((current) => {
+      const changed = current.map((entry) => uniqueIds.includes(entry.id)
+        ? { ...entry, pinned }
+        : entry);
+      if (!pinned || consulta.current.query.trim()) return changed;
+      const selectedSet = new Set(uniqueIds);
+      const selectedFirst = uniqueIds
+        .map((id) => changed.find((entry) => entry.id === id))
+        .filter((entry): entry is Entry => !!entry);
+      return [...selectedFirst, ...changed.filter((entry) => !selectedSet.has(entry.id))];
+    });
+    try {
+      await api.setEntriesPinned(uniqueIds, pinned);
+    } catch (e) {
+      setEntries((current) =>
+        current.map((entry) => snapshots.has(entry.id)
+          ? { ...entry, pinned: snapshots.get(entry.id)! }
+          : entry)
+      );
+      report(
+        "err",
+        t("Pin operation failed - {msg}", {
+          msg: e instanceof Error ? e.message : String(e),
+        })
+      );
+      pinMutationBusy.current = false;
+      return;
+    }
+    try {
+      await refresh();
+      flash(
+        pinned
+          ? t("{n} entries pinned", { n: uniqueIds.length })
+          : t("{n} entries unpinned", { n: uniqueIds.length })
+      );
+    } catch (e) {
+      // A gravação já foi confirmada pelo backend; uma falha apenas ao
+      // recarregar a página não deve desfazer visualmente o estado persistido.
+      console.warn("rayclip: pin persisted but list refresh failed:", e);
+    }
+    pinMutationBusy.current = false;
+  }, [entries, refresh, flash, report, t]);
+
+  const pinMany = useCallback(async () => {
+    if (selection.length < 2 || selectedEntries.length !== selection.length) return;
+    // Seleção mista tem semântica determinística: se algum item está solto,
+    // fixa todos; só desafixa quando todos já estão fixados.
+    const shouldPin = !selectedEntries.every((entry) => entry.pinned);
+    await mutatePins(selection, shouldPin);
+  }, [selection, selectedEntries, mutatePins]);
+
+  const pinOne = useCallback(async (entry: Entry) => {
+    await mutatePins([entry.id], !entry.pinned);
+  }, [mutatePins]);
+
   const remove = useCallback(
     async (id: string | null | undefined) => {
       if (!id) return;
@@ -800,6 +913,17 @@ export default function App() {
       ...(selection.length > 1
         ? [
             {
+              id: "pin-many",
+              label: t(
+                selectedEntries.length > 0 && selectedEntries.every((entry) => entry.pinned)
+                  ? "Unpin {n} Entries"
+                  : "Pin {n} Entries",
+                { n: selection.length }
+              ),
+              icon: <PinIcon size={15} />,
+              run: () => void pinMany(),
+            },
+            {
               id: "paste-many",
               label: t("Paste {n} Items in Order", { n: selection.length }),
               icon: <PasteIcon size={15} />,
@@ -852,6 +976,15 @@ export default function App() {
         run: () => void paste(selected.id),
       },
       {
+        id: "youtube-download",
+        label: t("Download from YouTube…"),
+        icon: <FileIcon size={15} />,
+        run: () => {
+          setPanelOpen(false);
+          setYoutubeDownloadOpen(true);
+        },
+      },
+      {
         id: "paste-plain",
         label: t("Paste as Plain Text"),
         icon: <TextIcon size={15} />,
@@ -894,9 +1027,8 @@ export default function App() {
         label: t(selected.pinned ? "Unpin Entry" : "Pin Entry"),
         icon: <PinIcon size={15} />,
         keys: keycaps(K.pin),
-        run: async () => {
-          await api.togglePin(selected.id);
-          await refresh();
+        run: () => {
+          void pinOne(selected);
           setPanelOpen(false);
         },
       },
@@ -1080,7 +1212,7 @@ export default function App() {
       });
     }
     return list;
-  }, [selected, paste, copy, remove, flash, cfg, selection, fmtOpen, pasteSelection, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
+  }, [selected, paste, copy, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
 
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
@@ -1220,8 +1352,8 @@ export default function App() {
         void startEdit(selected);
       } else if (matchAccel(e, K.pin) && selected) {
         e.preventDefault();
-        await api.togglePin(selected.id);
-        await refresh();
+        if (selection.length > 1) await pinMany();
+        else await pinOne(selected);
       } else if (matchAccel(e, K.copyText) && selected?.ocrText) {
         e.preventDefault();
         void api.copyOcrText(selected.id).then(() => flash(t("Image text copied")));
@@ -1259,7 +1391,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [move, paste, selected, query, panelOpen, copy, flash, settingsOpen, cfg, selection, pasteSelection, saveManyOpen, renamingId, startRename, report, remove, t, editing, confirmRecent, startEdit]);
+  }, [move, paste, selected, query, panelOpen, copy, flash, settingsOpen, cfg, selection, pasteSelection, saveManyOpen, renamingId, startRename, report, remove, t, editing, confirmRecent, startEdit, pinMany, pinOne]);
 
   return (
     <div
@@ -1291,9 +1423,15 @@ export default function App() {
       <>
       <NavBar
         query={query}
-        onQuery={setQuery}
+        onQuery={(value) => {
+          setQuery(value);
+          setSelection([]);
+        }}
         filter={filter}
-        onFilter={setFilter}
+        onFilter={(value) => {
+          setFilter(value);
+          setSelection([]);
+        }}
         onBack={() => void api.hideWindow()}
         inputRef={inputRef}
         locked={!!viewerEntry}
@@ -1314,7 +1452,7 @@ export default function App() {
             totalEntries={total}
             query={query}
             isOcrHit={(e) => matchedOnlyInOcr(e, query)}
-            onNearEnd={() => void loadMore()}
+            onNearEnd={loadMore}
             onContextMenu={openActionsFor}
             renamingId={renamingId}
             onRename={(id, title, cancel) => void commitRename(id, title, cancel)}
@@ -1327,6 +1465,7 @@ export default function App() {
           entries={visible}
           zoomArmed={zoomArmed}
           onZoomArmedChange={setZoomArmed}
+          suspendMedia={!!viewerEntry}
           onOpenImage={(e) => {
             setZoomArmed(false);
             setViewerEntry(e);
@@ -1376,6 +1515,14 @@ export default function App() {
           onDone={(msg, kind) => report(kind ?? "ok", msg)}
           t={t}
           lang={lang}
+        />
+      )}
+      {youtubeDownloadOpen && !settingsOpen && (
+        <YoutubeDownloadDialog
+          initialUrl={selected?.kind === "link" ? (selected.link?.url ?? selected.text ?? "") : ""}
+          onClose={() => setYoutubeDownloadOpen(false)}
+          onDone={(msg, kind) => report(kind ?? "ok", msg)}
+          t={t}
         />
       )}
       {viewerEntry && (

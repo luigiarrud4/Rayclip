@@ -2,6 +2,21 @@
 //! que o Explorer usa — `IShellItemImageFactory` — sem dependência externa.
 
 use std::path::{Path, PathBuf};
+
+const MAX_THUMB_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_THUMB_SOURCE_PIXELS: u64 = 9_000_000;
+const MAX_SHELL_BITMAP_SIDE: i32 = 4096;
+const MAX_SHELL_BITMAP_PIXELS: u64 = 4_000_000;
+
+fn bitmap_dimensions_valid(w: i32, h: i32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_SHELL_BITMAP_SIDE
+        && h <= MAX_SHELL_BITMAP_SIDE
+        && (w as u64)
+            .checked_mul(h as u64)
+            .is_some_and(|pixels| pixels <= MAX_SHELL_BITMAP_PIXELS)
+}
 use windows::core::HSTRING;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
@@ -34,12 +49,20 @@ fn hbitmap_to_rgba(
             hbm.into(),
             std::mem::size_of::<BITMAP>() as i32,
             Some(&mut bm as *mut _ as *mut core::ffi::c_void),
-    );
-        let (w, h) = if got_obj != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
-            (bm.bmWidth, bm.bmHeight.abs())
+        );
+        let (w, h) = if got_obj != 0 && bm.bmWidth > 0 {
+            let Some(height) = bm.bmHeight.checked_abs() else {
+                let _ = DeleteDC(hdc);
+                return None;
+            };
+            (bm.bmWidth, height)
         } else {
             (w, h)
         };
+        if !bitmap_dimensions_valid(w, h) {
+            let _ = DeleteDC(hdc);
+            return None;
+        }
         let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
 
         let mut bi = BITMAPINFO::default();
@@ -82,11 +105,38 @@ fn hbitmap_to_rgba(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::bitmap_dimensions_valid;
+
+    #[test]
+    fn limita_bitmap_de_thumbnail_do_shell() {
+        assert!(bitmap_dimensions_valid(512, 512));
+        assert!(!bitmap_dimensions_valid(10_000, 10_000));
+        assert!(!bitmap_dimensions_valid(i32::MAX, 1));
+        assert!(!bitmap_dimensions_valid(0, 1));
+    }
+}
+
 /// Gera (uma vez) a miniatura de um arquivo e devolve o caminho do PNG.
 /// Miniatura pequena (PNG) a partir dos bytes de uma imagem já decodificável.
 /// Usada na lista: sem isso a lista carregava a imagem **inteira** de cada
 /// linha (1305 imagens, 348 MB) — o app travava ao rolar.
 pub fn thumb_from_bytes(src: &[u8], max: u32) -> Option<Vec<u8>> {
+    if src.len() > MAX_THUMB_SOURCE_BYTES {
+        return None;
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(src))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if !(w as u64)
+        .checked_mul(h as u64)
+        .is_some_and(|pixels| pixels > 0 && pixels <= MAX_THUMB_SOURCE_PIXELS)
+    {
+        return None;
+    }
     let img = image::load_from_memory(src).ok()?;
     let th = img.thumbnail(max, max);
     let mut out = std::io::Cursor::new(Vec::new());

@@ -52,6 +52,7 @@ export function DetailsPane({
   onOpenImage,
   zoomArmed = false,
   onZoomArmedChange,
+  suspendMedia = false,
   t,
 }: {
   entry: Entry | null;
@@ -62,6 +63,8 @@ export function DetailsPane({
   /** Scroll dá zoom na prévia só depois que o usuário clica na imagem. */
   zoomArmed?: boolean;
   onZoomArmedChange?: (armed: boolean) => void;
+  /** Suspende players/imagens do painel enquanto o visualizador está aberto. */
+  suspendMedia?: boolean;
   t: T;
 }) {
   // A lista carrega só os primeiros 16 KB de cada texto (peso do IPC); aqui
@@ -73,6 +76,7 @@ export function DetailsPane({
   // GIF de verdade não tem seek: clicar na capa remonta o `<img>` e a
   // animação recomeça do quadro 0 — o “rebobinar” que o formato permite.
   const [gifKey, setGifKey] = useState(0);
+  const coverVideoRef = useRef<HTMLVideoElement | null>(null);
   // Uma tentativa por entrada e por sessão: o Chromium escondido custa um
   // render, então nada de repetir a cada seleção. Só dispara com a entrada
   // **aberta** aqui no painel e sem capa — nunca em segundo plano.
@@ -99,6 +103,27 @@ export function DetailsPane({
   const ytId = youtubeId(entry?.link?.url ?? entry?.text);
   useEffect(() => setCoverOk(true), [entry?.id, cover]);
 
+  // O fallback de autoplay precisa acompanhar o ciclo de vida do vídeo. Um
+  // ref callback inline criava timers/listeners novos a cada render e podia
+  // manter elementos já desmontados vivos por até 6 segundos.
+  useEffect(() => {
+    const el = coverVideoRef.current;
+    if (!el || suspendMedia) return;
+    const timer = window.setTimeout(() => {
+      if (el.readyState < 3) {
+        el.autoplay = false;
+        el.pause();
+        console.warn("rayclip: capa de video nao carregou em 6s — autoplay desligado (fallback)");
+      }
+    }, 6000);
+    const onPlaying = () => window.clearTimeout(timer);
+    el.addEventListener("playing", onPlaying, { once: true });
+    return () => {
+      window.clearTimeout(timer);
+      el.removeEventListener("playing", onPlaying);
+    };
+  }, [cover, entry?.id, suspendMedia]);
+
   useEffect(() => {
     const id = entry?.id;
     if (!id || entry?.kind !== "link" || cover) return;
@@ -123,19 +148,28 @@ export function DetailsPane({
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [zoomArmed, onZoomArmedChange]);
   const entryId = entry?.id ?? null;
+  const entryKind = entry?.kind;
   useEffect(() => {
     setFullText(null);
-    if (!entryId) return;
+    // Só estes tipos podem ter texto longo que a lista truncou. Pedir o texto
+    // integral de imagens/arquivos/cores durante o hover só disputa IPC e lock
+    // do store sem produzir qualquer conteúdo útil.
+    if (!entryId || !["text", "link", "email"].includes(entryKind ?? "")) return;
     let alive = true;
-    entryText(entryId)
-      .then((t) => {
-        if (alive) setFullText(t);
-      })
-      .catch(() => {});
+    // O painel acompanha o hover: aguardar um instante evita uma chamada por
+    // cada linha atravessada ao mover o mouse rapidamente pela lista.
+    const timer = window.setTimeout(() => {
+      entryText(entryId)
+        .then((t) => {
+          if (alive) setFullText(t);
+        })
+        .catch(() => {});
+    }, 120);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
-  }, [entryId]);
+  }, [entryId, entryKind]);
 
   if (!entry) {
     return (
@@ -184,7 +218,7 @@ export function DetailsPane({
 
   return (
     <aside className="details">
-      {entry.kind === "image" && entry.hasImage && (
+      {!suspendMedia && entry.kind === "image" && entry.hasImage && (
         <div
           className="preview preview-zoomable"
           title={t("Click the image to zoom")}
@@ -216,7 +250,7 @@ export function DetailsPane({
       {/* Vídeo/áudio não mostram a miniatura solta: o `<video>` logo abaixo já
           pinta o mesmo quadro como `poster`. Sem esta condição o painel exibia
           duas prévias iguais, uma imagem e um player. */}
-      {!temMidia && entry.kind !== "image" && !color && !isText && entry.hasThumb && (
+      {!suspendMedia && !temMidia && entry.kind !== "image" && !color && !isText && entry.hasThumb && (
         <div className="preview">
           <img
             src={mediaUrl("thumb", entry.id, entry.createdAt)}
@@ -226,7 +260,7 @@ export function DetailsPane({
         </div>
       )}
 
-      {temMidia && (
+      {!suspendMedia && temMidia && (
         <div className="preview preview-media">
           {entry.kind === "video" ? (
             <video
@@ -267,7 +301,7 @@ export function DetailsPane({
 
       {entry.kind === "link" && (
         <div className={`link-card${entry.link?.coverVideo || ytId ? " link-card-midia" : ""}`}>
-          {ytId ? (
+          {ytId && !suspendMedia ? (
             // YouTube: player embutido oficial (youtube-nocookie, sem conta e
             // sem chave de API) — os controles de seek/pular são os do
             // próprio YouTube, e `mute=1` é o que autoriza o autoplay.
@@ -283,7 +317,7 @@ export function DetailsPane({
               />
               <span className="media-hint">{t("Muted by default")}</span>
             </div>
-          ) : cover && coverOk ? (
+          ) : cover && coverOk && !suspendMedia ? (
             entry.link?.coverVideo ? (
               // Página de GIF que entrega o loop em mp4/webm: **player de
               // verdade**, igual aos vídeos copiados — com controles, mudo por
@@ -303,28 +337,7 @@ export function DetailsPane({
                   playsInline
                   controlsList="nodownload"
                   preload="metadata"
-                  ref={(el) => {
-                    // Fallback (§8.86): um vídeo que nunca chega a `playing`
-                    // (decode preso, arquivo truncado) não pode ficar para
-                    // sempre tentando autoplay e carregar o renderer — depois
-                    // de 6 s desligamos o autoplay; o usuário pode apertar
-                    // play manualmente.
-                    if (!el) return;
-                    const timer = window.setTimeout(() => {
-                      if (el.readyState < 3) {
-                        el.autoplay = false;
-                        el.pause();
-                        console.warn(
-                          "rayclip: capa de video nao carregou em 6s — autoplay desligado (fallback)"
-                        );
-                      }
-                    }, 6000);
-                    el.addEventListener(
-                      "playing",
-                      () => window.clearTimeout(timer),
-                      { once: true }
-                    );
-                  }}
+                  ref={coverVideoRef}
                   onError={() => setCoverOk(false)}
                 />
                 <span className="media-hint">{t("Muted by default")}</span>

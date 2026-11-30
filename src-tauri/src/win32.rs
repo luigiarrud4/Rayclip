@@ -233,7 +233,9 @@ fn set_wca_proc() -> Option<SetWcaFn> {
             return None;
         }
         PROC.store(proc as isize, std::sync::atomic::Ordering::Relaxed);
-        Some(std::mem::transmute::<*mut core::ffi::c_void, SetWcaFn>(proc))
+        Some(std::mem::transmute::<*mut core::ffi::c_void, SetWcaFn>(
+            proc,
+        ))
     }
 }
 
@@ -413,7 +415,11 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
                 // O véu acompanha o tema (ABGR): escuro `0C 0A 0A` no tema
                 // escuro, claro `FB F9 F8` no claro — senão o plano B repete o
                 // defeito do §8.79 (página clara embaixo de véu escuro).
-                let tint = if escuro { 0x55_0C_0A_0A_u32 } else { 0x55_FB_F9_F8_u32 };
+                let tint = if escuro {
+                    0x55_0C_0A_0A_u32
+                } else {
+                    0x55_FB_F9_F8_u32
+                };
                 set_acrylic(hwnd, tint);
             } else {
                 set_acrylic_none(hwnd);
@@ -917,10 +923,7 @@ pub fn redesenhar_moldura(h: isize) {
     }
 }
 
-
-static REAFIRMA_PENDENTE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
+static REAFIRMA_PENDENTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Pede **uma** reafirmação pendente. Sem isso, cada ativação (que é frequente:
 /// abrir, colar, clicar) enfileraria um `SetWindowPos` por mensagem.
@@ -994,8 +997,18 @@ pub fn faixa_nc(h: isize) -> (i32, i32) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
     let (mut jan, mut cli) = (
-        RECT { left: 0, top: 0, right: 0, bottom: 0 },
-        RECT { left: 0, top: 0, right: 0, bottom: 0 },
+        RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
     );
     unsafe {
         GetWindowRect(h as HWND, &mut jan);
@@ -1058,7 +1071,15 @@ fn zera_faixa(h: isize) -> (i32, i32) {
     unsafe {
         let estilo = GetWindowLongPtrW(h as HWND, GWL_STYLE);
         SetWindowLongPtrW(h as HWND, GWL_STYLE, estilo & !(WS_CAPTION as isize));
-        SetWindowPos(h as HWND, std::ptr::null_mut(), 0, 0, 0, 0, BASE | SWP_FRAMECHANGED);
+        SetWindowPos(
+            h as HWND,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            BASE | SWP_FRAMECHANGED,
+        );
     }
     faixa_nc(h)
 }
@@ -1324,11 +1345,44 @@ pub fn thread_below_normal() {
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Só libera uma trava separada para debug quando os diretórios de dados,
+/// cache/importação e temporários foram explicitamente isolados. Sem isso,
+/// debug e release compartilham a trava histórica e não podem abrir dois
+/// writers do mesmo banco.
+fn debug_profile_is_isolated() -> bool {
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let Some(root) = std::env::var_os("RAYCLIP_ISOLATED_PROFILE") else {
+        return false;
+    };
+    let root = std::path::PathBuf::from(root);
+    [
+        ("APPDATA", root.join("Roaming")),
+        ("LOCALAPPDATA", root.join("Local")),
+        ("TEMP", root.join("Temp")),
+        ("TMP", root.join("Temp")),
+    ]
+    .iter()
+    .all(|(key, expected)| {
+        std::env::var_os(key).map(std::path::PathBuf::from).as_ref() == Some(expected)
+    })
+}
+
 /// Single-instance guard: only one process may own the clipboard history store.
 pub fn already_running() -> bool {
     unsafe {
         use windows_sys::Win32::Foundation::SetLastError;
-        let name: Vec<u16> = r"Local\RayclipSingletonV1"
+        // Debug só recebe trava própria quando o launcher de profiling declara
+        // e comprova os quatro diretórios isolados. Um debug normal continua
+        // bloqueado pelo mutex do release para não abrir o banco real em paralelo.
+        let mutex_name = if debug_profile_is_isolated() {
+            r"Local\RayclipSingletonDebugV1"
+        } else {
+            r"Local\RayclipSingletonV1"
+        };
+        let name: Vec<u16> = mutex_name
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();

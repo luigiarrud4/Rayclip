@@ -103,7 +103,11 @@ pub fn versao_atual() -> String {
 }
 
 fn parse_versao(versao: &str) -> Option<Vec<u64>> {
-    let core = versao.trim().trim_start_matches('v').split(['-', '+']).next()?;
+    let core = versao
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
     core.split('.').map(|p| p.parse().ok()).collect()
 }
 
@@ -164,10 +168,7 @@ pub fn check(force: bool) -> Result<Option<UpdateInfo>, String> {
 }
 
 fn consultar() -> Result<Option<UpdateInfo>, String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/releases/latest",
-        repo()
-    );
+    let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
     let resp = agento(20)
         .get(&url)
         .set("Accept", "application/vnd.github+json")
@@ -175,15 +176,11 @@ fn consultar() -> Result<Option<UpdateInfo>, String> {
         .call();
     let resp = match resp {
         Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => {
-            return Err("no release published yet".to_string())
-        }
+        Err(ureq::Error::Status(404, _)) => return Err("no release published yet".to_string()),
         Err(ureq::Error::Status(403, _)) | Err(ureq::Error::Status(429, _)) => {
             return Err("GitHub rate limit reached — try again in a few minutes".to_string())
         }
-        Err(ureq::Error::Status(code, _)) => {
-            return Err(format!("GitHub answered {code}"))
-        }
+        Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub answered {code}")),
         Err(_) => return Err("could not reach GitHub (check the connection)".to_string()),
     };
 
@@ -485,7 +482,9 @@ pub fn relaunch(exe: &Path) -> Result<(), String> {
         Err(e) => {
             return Err(desfazer(
                 exe,
-                format!("the new version could not start, usually because antivirus blocked it ({e})"),
+                format!(
+                    "the new version could not start, usually because antivirus blocked it ({e})"
+                ),
             ))
         }
     };
@@ -627,7 +626,10 @@ mod tests {
         let d = tmp("nosha");
         let exe = d.join("rayclip.exe");
         std::fs::write(&exe, b"antigo").unwrap();
-        let mut info = info_com(b"novo", &format!("{DOWNLOAD_PREFIXO}a/b/releases/download/v1/rayclip.exe"));
+        let mut info = info_com(
+            b"novo",
+            &format!("{DOWNLOAD_PREFIXO}a/b/releases/download/v1/rayclip.exe"),
+        );
         info.sha256 = None;
         assert!(instalar(&info, &exe, |_, _| {}).is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"antigo");
@@ -654,7 +656,10 @@ mod tests {
         std::fs::write(&exe, b"antigo").unwrap();
         let staged = sibling(&exe, ".update");
         std::fs::write(&staged, b"novo").unwrap();
-        let info = info_com(b"outra coisa", "https://github.com/x/y/releases/download/v1/rayclip.exe");
+        let info = info_com(
+            b"outra coisa",
+            "https://github.com/x/y/releases/download/v1/rayclip.exe",
+        );
         // Simula a comparação que `instalar` faz depois do download.
         assert!(sha256_hex(&std::fs::read(&staged).unwrap()) != info.sha256.clone().unwrap());
         let _ = std::fs::remove_dir_all(&d);
@@ -748,7 +753,9 @@ mod tests {
     #[test]
     fn argumento_de_atualizacao_e_lido() {
         // `pid_substituido` lê `std::env::args`; o teste cobre o parsing.
-        let mut args = vec!["rayclip.exe", "--after-update", "4242"].into_iter().skip(1);
+        let mut args = vec!["rayclip.exe", "--after-update", "4242"]
+            .into_iter()
+            .skip(1);
         let mut achado = None;
         while let Some(a) = args.next() {
             if a == AFTER_UPDATE_FLAG {

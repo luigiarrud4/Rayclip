@@ -134,7 +134,14 @@ fn grouped(files: Vec<File>) -> Vec<((i64, bool), Vec<File>)> {
         // A chave é o par (instante, é_imagem) - antes era `bucket + 1`, que
         // podia colidir com o mtime real de uma imagem (perdida como duplicata)
         // e juntava TODAS as imagens copiadas dentro do mesmo bloco de 2 s.
-        let key = (if f.kind == Kind::Image { f.mtime } else { bucket }, f.kind == Kind::Image);
+        let key = (
+            if f.kind == Kind::Image {
+                f.mtime
+            } else {
+                bucket
+            },
+            f.kind == Kind::Image,
+        );
         groups.entry(key).or_default().push(f);
     }
     groups.into_iter().collect()
@@ -315,7 +322,10 @@ fn cf_html_text(raw: &str) -> Option<String> {
             };
             match (off("StartFragment:"), off("EndFragment:")) {
                 (Some(s), Some(e))
-                    if e > s && e <= raw.len() && raw.is_char_boundary(s) && raw.is_char_boundary(e) =>
+                    if e > s
+                        && e <= raw.len()
+                        && raw.is_char_boundary(s)
+                        && raw.is_char_boundary(e) =>
                 {
                     &raw[s..e]
                 }

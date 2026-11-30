@@ -226,7 +226,11 @@ mod tests {
 
         let gravado = std::fs::read(&path).unwrap();
         assert_ne!(gravado, crua, "a chave crua deveria ter sido substituida");
-        assert_eq!(unprotect(&gravado).unwrap(), crua, "DPAPI deveria abrir a nova");
+        assert_eq!(
+            unprotect(&gravado).unwrap(),
+            crua,
+            "DPAPI deveria abrir a nova"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -26,6 +26,8 @@ export const copyEntry = (id: string, plainText = false) =>
 export type Mudanca = { removed: number; total: number };
 
 export const togglePin = (id: string) => invoke<Mudanca>("toggle_pin", { id });
+export const setEntriesPinned = (ids: string[], pinned: boolean) =>
+  invoke<Mudanca>("set_entries_pinned", { ids, pinned });
 export const movePinned = (id: string, up: boolean) =>
   invoke<Mudanca>("move_pinned", { id, up });
 export const updateEntryContent = (id: string, text: string) =>
@@ -58,6 +60,22 @@ export const ocrDisponivel = () => {
 export const hideWindow = () => invoke<void>("hide_window");
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
+export type YoutubeToolStatus = { ytDlp: boolean; deno: boolean; ffmpeg: boolean; winget: boolean; toolsDir: string };
+export type YoutubeProgress = {
+  percent: number | null;
+  downloaded: number;
+  total: number;
+  speed: string;
+  eta: string;
+  state: string;
+};
+export const youtubeToolStatus = () => invoke<YoutubeToolStatus>("youtube_tool_status");
+export const youtubeInstallTools = (includeFfmpeg: boolean) =>
+  invoke<YoutubeToolStatus>("youtube_install_tools", { includeFfmpeg });
+export const youtubePickFolder = () => invoke<string | null>("youtube_pick_folder");
+export const youtubeDownload = (url: string, mode: string, quality: string, folder: string) =>
+  invoke<string>("youtube_download", { url, mode, quality, folder });
+export const youtubeCancelDownload = () => invoke<boolean>("youtube_cancel_download");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) =>
   invoke<string[]>("save_settings", { settings });

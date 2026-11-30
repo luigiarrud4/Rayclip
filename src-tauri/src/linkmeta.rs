@@ -204,7 +204,7 @@ fn ip_publico(ip: std::net::IpAddr) -> bool {
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))    // benchmark
                 || (o[0] == 198 && o[1] == 51 && o[2] == 100)     // documentacao
                 || (o[0] == 203 && o[1] == 0 && o[2] == 113)      // documentacao
-                || o[0] >= 224)                                   // multicast/reservado
+                || o[0] >= 224) // multicast/reservado
         }
         V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -219,7 +219,7 @@ fn ip_publico(ip: std::net::IpAddr) -> bool {
                 || s[0] & 0xffc0 == 0xfec0            // fec0::/10 site local
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentacao
                 || s[0] == 0x2002                     // 6to4 (encapsula IPv4)
-                || (s[0] == 0x2001 && s[1] == 0))     // Teredo
+                || (s[0] == 0x2001 && s[1] == 0)) // Teredo
         }
     }
 }
@@ -345,7 +345,10 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
         return None;
     }
     let file = fav_file(media, &host)?;
-    if std::fs::metadata(&file).map(|m| m.len() > 0).unwrap_or(false) {
+    if std::fs::metadata(&file)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false)
+    {
         return Some(format!("http://rayclip.localhost/fav/{host}"));
     }
     let root = registrable(&host);
@@ -394,7 +397,9 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
             continue;
         }
         let html = String::from_utf8_lossy(&body);
-        let Some(href) = find_icon(&html) else { continue };
+        let Some(href) = find_icon(&html) else {
+            continue;
+        };
         let u = resolve(&final_url, &href);
         let Some((ct2, bytes)) = http_get(&u, ICON_MAX) else {
             continue;
@@ -478,10 +483,16 @@ pub fn minimal(url: &str, media: &std::path::Path) -> LinkMeta {
 
 /// Ícone do link: guarda os bytes do `<link rel="icon">` no cache por host e
 /// devolve a URL local; sem ícone declarado, cai no favicon do domínio.
-pub fn resolve_icon(media: &std::path::Path, page_url: &str, href: Option<String>) -> Option<String> {
+pub fn resolve_icon(
+    media: &std::path::Path,
+    page_url: &str,
+    href: Option<String>,
+) -> Option<String> {
     let host = host_of(page_url);
     if let (Some(h), Some(file)) = (href.as_deref(), fav_file(media, &host)) {
-        let exists = std::fs::metadata(&file).map(|m| m.len() > 0).unwrap_or(false);
+        let exists = std::fs::metadata(&file)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
         if !exists {
             let u = resolve(page_url, h);
             if let Some((ct, bytes)) = http_get(&u, ICON_MAX) {
@@ -954,7 +965,7 @@ __RAYCLIP_CT__";
     if !url_permitida(url) {
         return None;
     }
-    let out = Command::new("curl.exe")
+    let mut child = Command::new("curl.exe")
         .args([
             "-sS",
             "--max-redirs",
@@ -982,22 +993,48 @@ __RAYCLIP_CT__";
         .stderr(Stdio::null())
         .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // `Command::output()` acumulava a resposta inteira antes de aplicar `max`.
+    // Um servidor sem Content-Length podia, portanto, consumir memória sem
+    // limite. Captura só o teto + o rodapé Content-Type e continua drenando o
+    // pipe até o curl terminar (ou atingir --max-time).
+    let captured = read_capped(&mut stdout, max.saturating_add(1024));
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
     // O corpo vem antes da marca; o tipo de conteudo vem depois dela.
-    let (corpo, ct) = match rfind(&out.stdout, MARCA.as_bytes()) {
+    let (corpo, ct) = match rfind(&captured, MARCA.as_bytes()) {
         Some(i) => (
-            out.stdout[..i].to_vec(),
-            String::from_utf8_lossy(&out.stdout[i + MARCA.len()..])
+            captured[..i].to_vec(),
+            String::from_utf8_lossy(&captured[i + MARCA.len()..])
                 .trim()
                 .to_string(),
         ),
-        None => (out.stdout.clone(), String::new()),
+        None => (captured, String::new()),
     };
-    if corpo.is_empty() {
+    if corpo.is_empty() || corpo.len() >= max {
         return None;
     }
-    Some((ct, corpo.into_iter().take(max).collect()))
+    Some((ct, corpo))
+}
+
+/// Captura no máximo `limit` bytes, mas drena o restante do pipe para o
+/// subprocesso não bloquear ao escrever. A memória usada é sempre limitada.
+fn read_capped<R: std::io::Read>(reader: &mut R, limit: usize) -> Vec<u8> {
+    let mut captured = Vec::with_capacity(limit.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let remaining = limit.saturating_sub(captured.len());
+        captured.extend_from_slice(&chunk[..n.min(remaining)]);
+    }
+    captured
 }
 
 /// Última ocorrência de `needle` em `hay` (o corpo pode conter a marca).
@@ -1051,8 +1088,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         // guarda como capa. É o "só mandar o link e o GIF aparece" do Discord —
         // e como os bytes vão crus para o disco, o GIF anima na tela.
         let ct_l = ct.to_ascii_lowercase();
-        let parece_imagem =
-            ct_l.starts_with("image/") || extensao_de_midia(&url) == Some("imagem");
+        let parece_imagem = ct_l.starts_with("image/") || extensao_de_midia(&url) == Some("imagem");
         let parece_video = ct_l.starts_with("video/") || extensao_de_midia(&url) == Some("video");
         if (parece_imagem || parece_video) && !url_permitida(&url) {
             return Some(meta);
@@ -1137,10 +1173,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
     }
     // 2. Metadados da página.
     let og_img = meta_content(&html, &["og:image:secure_url", "og:image", "twitter:image"]);
-    let og_vid = meta_content(
-        &html,
-        &["og:video:secure_url", "og:video:url", "og:video"],
-    );
+    let og_vid = meta_content(&html, &["og:video:secure_url", "og:video:url", "og:video"]);
     let imagem_animada = og_img.as_deref().is_some_and(|u| {
         let l = u.to_ascii_lowercase();
         l.contains(".gif") || l.contains(".webp")
@@ -1177,6 +1210,15 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
 mod testes {
     use super::*;
 
+    #[test]
+    fn saida_curl_tem_limite_de_memoria() {
+        let bytes = vec![b'x'; 2_000_000];
+        assert_eq!(
+            read_capped(&mut std::io::Cursor::new(bytes), 4096).len(),
+            4096
+        );
+    }
+
     /// Link que **é** a mídia (GIF do tenor, print no imgur) é reconhecido pela
     /// extensão; página normal não é.
     #[test]
@@ -1198,7 +1240,10 @@ mod testes {
                 Some("https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif"),
             ),
             // já é a mídia direta: nada a montar
-            ("https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif", None),
+            (
+                "https://media.giphy.com/media/3o7abKhOpu0NwenH3O/giphy.gif",
+                None,
+            ),
             // slug sem id utilizável
             ("https://giphy.com/gifs/semid", None),
             // outro site
@@ -1231,7 +1276,10 @@ mod testes {
 
     #[test]
     fn extensao_de_midia_reconhece_gif_e_video() {
-        assert_eq!(extensao_de_midia("https://media.tenor.com/x/gato.gif"), Some("imagem"));
+        assert_eq!(
+            extensao_de_midia("https://media.tenor.com/x/gato.gif"),
+            Some("imagem")
+        );
         assert_eq!(
             extensao_de_midia("https://i.imgur.com/abc.PNG?size=large"),
             Some("imagem")
@@ -1261,7 +1309,12 @@ mod testes {
 
     #[test]
     fn meta_content_ignora_trecho_sem_menor_que() {
-        let html = concat!("texto solto og:title aqui ", "<meta ", "property='og:title' ", "content='Titulo'>");
+        let html = concat!(
+            "texto solto og:title aqui ",
+            "<meta ",
+            "property='og:title' ",
+            "content='Titulo'>"
+        );
         assert_eq!(meta_content(html, &["og:title"]).as_deref(), Some("Titulo"));
     }
 

@@ -138,7 +138,12 @@ pub fn windows_transparency() -> bool {
                 .split("reg_dword")
                 .nth(1)
                 .and_then(|r| r.split("0x").nth(1))
-                .map(|h| h.trim().chars().take_while(|c| c.is_ascii_hexdigit()).collect::<String>())
+                .map(|h| {
+                    h.trim()
+                        .chars()
+                        .take_while(|c| c.is_ascii_hexdigit())
+                        .collect::<String>()
+                })
                 .and_then(|h| u32::from_str_radix(&h, 16).ok());
             val == Some(1)
         }

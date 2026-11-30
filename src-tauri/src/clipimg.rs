@@ -7,6 +7,15 @@
 
 use image::GenericImageView;
 
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 9_000_000;
+
+fn dimensoes_validas(w: u32, h: u32) -> bool {
+    (w as u64)
+        .checked_mul(h as u64)
+        .is_some_and(|pixels| pixels > 0 && pixels <= MAX_IMAGE_PIXELS)
+}
+
 macro_rules! cstr16 {
     ($s:expr) => {{
         let mut v: Vec<u16> = $s.encode_utf16().collect();
@@ -17,6 +26,17 @@ macro_rules! cstr16 {
 
 /// Publica uma imagem que está em memória (bytes PNG/GIF/JPEG do banco).
 pub fn write_image_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("imagem grande demais para o clipboard".into());
+    }
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if !dimensoes_validas(w, h) {
+        return Err("dimensoes da imagem excedem o limite seguro".into());
+    }
     let is_gif = bytes.starts_with(b"GIF8");
     let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     publish(img, bytes, is_gif)
@@ -24,23 +44,40 @@ pub fn write_image_bytes(bytes: &[u8]) -> Result<(), String> {
 
 #[allow(dead_code)]
 pub fn write_image(png_path: &std::path::Path) -> Result<(), String> {
-    let img = image::open(png_path).map_err(|e| e.to_string())?;
-    let png = std::fs::read(png_path).map_err(|e| e.to_string())?;
-    let is_gif = png.starts_with(b"GIF8");
-    publish(img, &png, is_gif)
+    if std::fs::metadata(png_path)
+        .map_err(|e| e.to_string())?
+        .len()
+        > MAX_IMAGE_BYTES as u64
+    {
+        return Err("imagem grande demais para o clipboard".into());
+    }
+    let bytes = std::fs::read(png_path).map_err(|e| e.to_string())?;
+    write_image_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dimensoes_validas;
+
+    #[test]
+    fn rejeita_dimensoes_que_excedem_o_limite_de_memoria() {
+        assert!(dimensoes_validas(3840, 2160));
+        assert!(!dimensoes_validas(10_000, 10_000));
+        assert!(!dimensoes_validas(0, 100));
+    }
 }
 
 fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), String> {
     let (w, h) = img.dimensions();
-    // BGRA, bottom-up (biHeight > 0)
-    let rgba = img.to_rgba8();
-    let pixels = rgba.as_raw();
     let (wu, hu) = (w as usize, h as usize);
     let dib_len = wu
         .checked_mul(hu)
         .and_then(|n| n.checked_mul(4))
-        .filter(|n| *n <= u32::MAX as usize)
+        .filter(|n| *n <= u32::MAX as usize && (w as u64) * (h as u64) <= MAX_IMAGE_PIXELS)
         .ok_or_else(|| "imagem grande demais para o clipboard".to_string())?;
+    // Só aloque os pixels depois de validar dimensões e overflow.
+    let rgba = img.to_rgba8();
+    let pixels = rgba.as_raw();
     if pixels.len() < dib_len {
         return Err("buffer RGBA inconsistente".into());
     }
@@ -135,10 +172,7 @@ fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), S
                 // inválido que quebrava apps que pedem PNG de verdade.
                 let gif_name = cstr16!("GIF");
                 let gif_fmt = RegisterClipboardFormatW(gif_name.as_ptr());
-                crate::log(&format!(
-                    "clipimg: gif_fmt={gif_fmt} bytes={}",
-                    bytes.len()
-                ));
+                crate::log(&format!("clipimg: gif_fmt={gif_fmt} bytes={}", bytes.len()));
                 if gif_fmt != 0 {
                     match set_blob(gif_fmt, bytes) {
                         Ok(_) => crate::log("clipimg: GIF ok"),
@@ -149,10 +183,7 @@ fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), S
                 // ---- "PNG" ----
                 let png_name = cstr16!("PNG");
                 let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
-                crate::log(&format!(
-                    "clipimg: png_fmt={png_fmt} bytes={}",
-                    bytes.len()
-                ));
+                crate::log(&format!("clipimg: png_fmt={png_fmt} bytes={}", bytes.len()));
                 if png_fmt != 0 {
                     match set_blob(png_fmt, bytes) {
                         Ok(_) => crate::log("clipimg: PNG ok"),

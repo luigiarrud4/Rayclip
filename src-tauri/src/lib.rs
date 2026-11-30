@@ -15,6 +15,7 @@ mod thumbs;
 mod update;
 mod webmeta;
 mod win32;
+mod youtube;
 
 use clipboard_win::Setter;
 use serde::Deserialize;
@@ -99,20 +100,22 @@ fn apply_shortcuts(app: &AppHandle, cfg: &mut settings::Settings) -> Vec<String>
             Err(e) => {
                 log(&format!("atalho {combo} indisponivel: {e}"));
                 // Volta para o último atalho bom deste campo, se houver.
-                let antigo = anteriores.as_ref().map(|(a, b)| {
-                    if indice == 0 {
-                        a.clone()
-                    } else {
-                        b.clone()
-                    }
-                });
+                let antigo =
+                    anteriores.as_ref().map(
+                        |(a, b)| {
+                            if indice == 0 {
+                                a.clone()
+                            } else {
+                                b.clone()
+                            }
+                        },
+                    );
                 let mut mantido = None;
                 if let Some(antigo) = antigo.filter(|a| !a.trim().is_empty() && *a != combo) {
                     let h2 = app.clone();
                     let ok = gs
                         .on_shortcut(antigo.as_str(), move |_a, _s, event| {
-                            if event.state()
-                                == tauri_plugin_global_shortcut::ShortcutState::Pressed
+                            if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed
                             {
                                 toggle_window(&h2);
                             }
@@ -179,14 +182,16 @@ fn apply_settings(
         };
     }
     let mut warnings = Vec::new();
-    if mudou!(|a: &settings::Settings, b: &settings::Settings| a.show_hotkey != b.show_hotkey
-        || a.paste_hotkey != b.paste_hotkey)
-    {
+    if mudou!(
+        |a: &settings::Settings, b: &settings::Settings| a.show_hotkey != b.show_hotkey
+            || a.paste_hotkey != b.paste_hotkey
+    ) {
         warnings.extend(apply_shortcuts(app, cfg));
     }
-    if mudou!(|a: &settings::Settings, b: &settings::Settings| a.max_entries != b.max_entries
-        || a.retention_days != b.retention_days)
-    {
+    if mudou!(
+        |a: &settings::Settings, b: &settings::Settings| a.max_entries != b.max_entries
+            || a.retention_days != b.retention_days
+    ) {
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         store.set_max_entries(cfg.max_entries);
@@ -197,7 +202,9 @@ fn apply_settings(
             warnings.push(format!("win+v: {e}"));
         }
     }
-    if mudou!(|a: &settings::Settings, b: &settings::Settings| a.launch_at_login != b.launch_at_login) {
+    if mudou!(
+        |a: &settings::Settings, b: &settings::Settings| a.launch_at_login != b.launch_at_login
+    ) {
         if let Err(e) = sysinteg::set_startup(cfg.launch_at_login) {
             warnings.push(format!("startup: {e}"));
         }
@@ -265,6 +272,25 @@ fn b64_decode(texto: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(texto).ok()
 }
 
+/// Lê payload de arrasto com limite aplicado ANTES da alocação. `read()` direto
+/// carregava o arquivo inteiro e só depois comparava com MAX_ARRASTO: arrastar
+/// um ISO/ZIP de vários GB podia consumir toda a RAM mesmo sendo recusado.
+fn read_drag_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_ARRASTO {
+        return Err("conteudo grande demais para arrastar".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ARRASTO + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_ARRASTO {
+        return Err("conteudo grande demais para arrastar".into());
+    }
+    Ok(bytes)
+}
+
 /// Caminho que o arrasto do **sistema** pode entregar: local (`C:\...`) e que
 /// ainda existe no disco.
 ///
@@ -326,6 +352,10 @@ async fn drag_payload(state: State<'_, AppState>, id: String) -> Result<DragPayl
         let Some(e) = store.get(&id).cloned() else {
             return Err("entry not found".into());
         };
+        // Não leia um BLOB enorme só para descartá-lo depois em `monta_payload`.
+        if e.has_image && e.size_bytes > MAX_ARRASTO {
+            return Err("conteudo grande demais para arrastar".into());
+        }
         let img = if e.has_image {
             store.image_bytes(&id)
         } else {
@@ -369,9 +399,9 @@ fn monta_payload(
         } else {
             let tmp = std::env::temp_dir().join(format!("rayclip-drag-{id}.{ext}"));
             encode_image(&img, is_gif, &tmp.to_string_lossy(), &ext)?;
-            let lido = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+            let lido = read_drag_file(&tmp);
             let _ = std::fs::remove_file(&tmp);
-            lido
+            lido?
         }
     } else if let Some(p) = entry
         .paths
@@ -403,12 +433,15 @@ fn monta_payload(
             }
         }
         mime = mime_of_path(&p);
-        std::fs::read(&p).map_err(|e| e.to_string())?
+        read_drag_file(&p)?
     } else if let Some(arquivo) = caminho_do_texto(entry) {
         // O Windows copia arquivos como `CF_HDROP` **e** texto com o caminho;
         // quando só o texto fica guardado, o arrasto ainda tem que entregar o
         // arquivo (era o caso do `.png` que virava `.txt`).
-        if let Some(e) = arquivo.extension().map(|e| e.to_string_lossy().to_lowercase()) {
+        if let Some(e) = arquivo
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+        {
             if !e.is_empty() {
                 ext = e;
             }
@@ -430,7 +463,7 @@ fn monta_payload(
             }
         }
         mime = mime_of_path(&arquivo);
-        std::fs::read(&arquivo).map_err(|e| e.to_string())?
+        read_drag_file(&arquivo)?
     } else {
         let t = texto_do_entry(entry);
         let mut corte = t.len().min(MAX_ARRASTO_TEXTO);
@@ -445,7 +478,10 @@ fn monta_payload(
         return Err("conteudo grande demais para arrastar".into());
     }
     let link = entry.kind == "link";
-    crate::log(&format!("drag payload: {stem}.{ext} {mime} {} bytes", bytes.len()));
+    crate::log(&format!(
+        "drag payload: {stem}.{ext} {mime} {} bytes",
+        bytes.len()
+    ));
     Ok(DragPayload {
         name: format!("{stem}.{ext}"),
         data: b64_encode(&bytes),
@@ -520,78 +556,82 @@ fn drag_end() {
     ARRASTANDO.store(false, Ordering::SeqCst);
 }
 
-
-
 #[tauri::command]
 fn get_settings(state: State<AppState>) -> settings::Settings {
     lock_settings(&state.settings).clone()
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     app: AppHandle,
-    state: State<AppState>,
     settings: settings::Settings,
 ) -> Result<Vec<String>, String> {
-    let inicio = std::time::Instant::now();
-    // Estado **anterior** (o que está valendo), para aplicar só o que mudou.
-    let anterior = lock_settings(&state.settings).clone();
-    let mut cfg = settings.sanitized();
-    cfg.save(&app)?;
-    *lock_settings(&state.settings) = cfg.clone();
-    let warnings = apply_settings(&app, Some(&anterior), &mut cfg);
-    // Se algum atalho foi revertido (já usado por outro app), o valor mantido
-    // tem que ir para o disco — senão a próxima abertura tentaria de novo o
-    // atalho impossível e o app ficaria sem atalho de novo.
-    if cfg.show_hotkey != anterior.show_hotkey || cfg.paste_hotkey != anterior.paste_hotkey {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let inicio = std::time::Instant::now();
+        // Estado **anterior** (o que está valendo), para aplicar só o que mudou.
+        let anterior = lock_settings(&state.settings).clone();
+        let mut cfg = settings.sanitized();
         cfg.save(&app)?;
         *lock_settings(&state.settings) = cfg.clone();
-    }
-    // Tempo da gravação a partir daqui: `save_settings` que passa de ~100 ms é
-    // sinal de que algum passo caro voltou a rodar sem necessidade.
-    log(&format!(
-        "settings saved in {} ms ({} avisos)",
-        inicio.elapsed().as_millis(),
-        warnings.len()
-    ));
-    // Avisa a UI (tema, cores e toggles aplicados na hora).
-    let _ = app.emit("settings:changed", ());
-    Ok(warnings)
+        let warnings = apply_settings(&app, Some(&anterior), &mut cfg);
+        // Se algum atalho foi revertido (já usado por outro app), o valor mantido
+        // tem que ir para o disco — senão a próxima abertura tentaria de novo o
+        // atalho impossível e o app ficaria sem atalho de novo.
+        if cfg.show_hotkey != anterior.show_hotkey || cfg.paste_hotkey != anterior.paste_hotkey {
+            cfg.save(&app)?;
+            *lock_settings(&state.settings) = cfg.clone();
+        }
+        log(&format!(
+            "settings saved in {} ms ({} avisos)",
+            inicio.elapsed().as_millis(),
+            warnings.len()
+        ));
+        let _ = app.emit("settings:changed", ());
+        Ok(warnings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Reinicia o Explorer para o `DisabledHotkeys` (Win+V) valer.
 #[tauri::command]
-fn restart_explorer() -> Result<(), String> {
-    sysinteg::restart_explorer()
+async fn restart_explorer() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(sysinteg::restart_explorer)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Liga/desliga os "efeitos de transparência" do Windows (necessário para o
 /// fundo translúcido aparecer). Só mexe em HKCU, o usuário pode reverter.
 #[tauri::command]
-fn set_windows_transparency(
-    app: AppHandle,
-    state: State<AppState>,
-    enable: bool,
-) -> Result<bool, String> {
-    sysinteg::set_windows_transparency(enable)?;
-    let translucent = { lock_settings(&state.settings).translucent };
-    if let Some(win) = app.get_webview_window("main") {
-        if let Ok(h) = win.hwnd() {
-            let escuro = app
-                .try_state::<AppState>()
-                .map(|st| st.settings.lock().unwrap_or_else(|e| e.into_inner()).theme != "light")
-                .unwrap_or(true);
-            win32::apply_backdrop(h.0 as isize, if translucent && enable { 2 } else { 1 }, escuro);
+async fn set_windows_transparency(app: AppHandle, enable: bool) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        sysinteg::set_windows_transparency(enable)?;
+        let state = app.state::<AppState>();
+        let (translucent, dark) = {
+            let settings = lock_settings(&state.settings);
+            (settings.translucent, settings.theme != "light")
+        };
+        if let Some(win) = app.get_webview_window("main") {
+            if let Ok(h) = win.hwnd() {
+                win32::apply_backdrop(
+                    h.0 as isize,
+                    if translucent && enable { 2 } else { 1 },
+                    dark,
+                );
+            }
         }
-    }
-    Ok(sysinteg::windows_transparency())
+        Ok(sysinteg::windows_transparency())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Cache do estado do Windows: `reg query` + `schtasks` custam ~100 ms e eram
 /// executados a cada montagem da interface. 30 s de validade; a página de
 /// configurações pede `force` depois de cada alteração.
-static SYS_CACHE: std::sync::Mutex<Option<(u64, serde_json::Value)>> =
-    std::sync::Mutex::new(None);
+static SYS_CACHE: std::sync::Mutex<Option<(u64, serde_json::Value)>> = std::sync::Mutex::new(None);
 
 fn agora_ms() -> u64 {
     std::time::SystemTime::now()
@@ -672,7 +712,9 @@ async fn update_install(app: AppHandle) -> Result<String, String> {
 
 /// Estado real do Windows: o Win+V nativo está desativado?
 #[tauri::command]
-fn system_status(state: State<AppState>, force: Option<bool>) -> serde_json::Value {
+async fn system_status(app: AppHandle, force: Option<bool>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+    let state = app.state::<AppState>();
     let force = force.unwrap_or(false);
     if !force {
         if let Ok(g) = SYS_CACHE.lock() {
@@ -706,6 +748,9 @@ fn system_status(state: State<AppState>, force: Option<bool>) -> serde_json::Val
         *g = Some((agora_ms(), valor.clone()));
     }
     valor
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Lock tolerante a **envenenamento**: se outra thread sofrer panic segurando o
@@ -746,7 +791,9 @@ fn migra_links_para_arquivos(app: &AppHandle) {
         let _ = std::fs::create_dir_all(media.join("fav"));
         let _ = std::fs::create_dir_all(media.join("covers"));
         for e in store.entries.iter_mut() {
-            let Some(link) = e.link.as_mut() else { continue };
+            let Some(link) = e.link.as_mut() else {
+                continue;
+            };
             let url = link
                 .url
                 .clone()
@@ -779,15 +826,16 @@ fn migra_links_para_arquivos(app: &AppHandle) {
                             let _ = std::fs::write(&p, bytes);
                         }
                         if p.exists() {
-                            link.image_path =
-                                Some(format!("http://rayclip.localhost/cover/{key}"));
+                            link.image_path = Some(format!("http://rayclip.localhost/cover/{key}"));
                         }
                     }
                 }
             }
             if let Some(l) = e.link.as_ref() {
                 if l.icon.as_deref().is_some_and(|i| i.starts_with("data:"))
-                    || l.image_path.as_deref().is_some_and(|i| i.starts_with("data:"))
+                    || l.image_path
+                        .as_deref()
+                        .is_some_and(|i| i.starts_with("data:"))
                 {
                     continue;
                 }
@@ -799,7 +847,10 @@ fn migra_links_para_arquivos(app: &AppHandle) {
         }
     }
     if !mudou.is_empty() {
-        log(&format!("migracao: {} links com imagem em arquivo", mudou.len()));
+        log(&format!(
+            "migracao: {} links com imagem em arquivo",
+            mudou.len()
+        ));
         notify_changed(app);
     }
 }
@@ -836,7 +887,9 @@ fn paste_with_retry(target: isize) {
         if win32::paste_into(target) {
             return;
         }
-        log(&format!("paste_into: tentativa {tentativa} falhou, repetindo"));
+        log(&format!(
+            "paste_into: tentativa {tentativa} falhou, repetindo"
+        ));
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -857,6 +910,11 @@ static FAV_EM_VOO: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>>
 /// retentativas em fundo a cada passada de mouse.
 static FAV_FALHARAM: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
+static FAV_QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+static FAV_WORKER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const FAV_QUEUE_MAX: usize = 128;
 
 fn fav_set(nome: &str) -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
     let lock = match nome {
@@ -866,6 +924,10 @@ fn fav_set(nome: &str) -> std::sync::MutexGuard<'static, std::collections::HashS
     lock.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+fn fav_queue() -> &'static Mutex<std::collections::VecDeque<String>> {
+    FAV_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
 }
 
 /// Baixa o favicon de um host **fora do thread da UI** (§8.87). Chamado pela
@@ -881,16 +943,55 @@ fn agendar_favicon(app: AppHandle, host: String) {
             return; // já tem uma busca deste host rodando
         }
     }
+    {
+        let mut queue = fav_queue().lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= FAV_QUEUE_MAX {
+            if let Some(discarded) = queue.pop_front() {
+                fav_set("voo").remove(&discarded);
+                fav_set("falha").insert(discarded);
+            }
+        }
+        queue.push_back(host);
+    }
+    iniciar_favicon_worker(app);
+}
+
+/// Um único worker baixa favicons. O cache de host evita duplicatas; a fila
+/// limitada impede que um histórico com muitos domínios crie centenas de
+/// threads de rede simultâneas.
+fn iniciar_favicon_worker(app: AppHandle) {
+    if FAV_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
-        let media = media_dir_cacheada(&app);
-        let ok = linkmeta::favicon_url(&media, &format!("https://{host}/")).is_some();
-        fav_set("voo").remove(&host);
-        if ok {
-            log(&format!("fav: ícone de {host} baixado em fundo -> fav:ready"));
-            let _ = app.emit("fav:ready", serde_json::json!({ "host": host }));
-        } else {
-            log(&format!("fav: ícone de {host} não baixou (fundo); não insiste nesta sessão"));
-            fav_set("falha").insert(host);
+        loop {
+            let host = fav_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(host) = host else { break };
+            let media = media_dir_cacheada(&app);
+            let ok = linkmeta::favicon_url(&media, &format!("https://{host}/")).is_some();
+            fav_set("voo").remove(&host);
+            if ok {
+                log(&format!(
+                    "fav: ícone de {host} baixado em fundo -> fav:ready"
+                ));
+                let _ = app.emit("fav:ready", serde_json::json!({ "host": host }));
+            } else {
+                log(&format!(
+                    "fav: ícone de {host} não baixou (fundo); não insiste nesta sessão"
+                ));
+                fav_set("falha").insert(host);
+            }
+        }
+        FAV_WORKER_RUNNING.store(false, Ordering::SeqCst);
+        if !fav_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            iniciar_favicon_worker(app);
         }
     });
 }
@@ -959,7 +1060,6 @@ fn heartbeat() {
     }
     TENTATIVAS_RELOAD.store(0, Ordering::SeqCst);
 }
-
 
 fn set_shown(v: bool) {
     SHOWN.store(v, Ordering::SeqCst);
@@ -1044,18 +1144,120 @@ fn entries_now(state: &AppState) -> Vec<Entry> {
     list
 }
 
-fn run_ocr_for(app: AppHandle, id: String) {
+fn run_ocr_for(app: AppHandle, id: String, explicit: bool) {
     if !lock_settings(&app.state::<AppState>().settings).ocr_enabled {
         return;
     }
-    std::thread::spawn(move || {
-        // Indexar imagem é trabalho de fundo: fica abaixo do normal para não
-        // roubar CPU da janela enquanto o usuário rola o histórico.
-        win32::thread_below_normal();
-        let Some(_slot) = acquire_job(20_000) else {
+    {
+        let mut pending = ocr_pending_ids().lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.insert(id.clone()) {
+            // Uma solicitação manual promove um item automático que ainda está
+            // aguardando na fila, mas não agenda OCR duplicado se já estiver em
+            // execução.
+            if explicit {
+                let queue = ocr_queue().lock().unwrap_or_else(|e| e.into_inner());
+                if queue.iter().any(|queued| queued == &id) {
+                    ocr_urgent_ids()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id);
+                }
+            }
             return;
-        };
-        ocr_one(&app, &id);
+        }
+        let mut queue = ocr_queue().lock().unwrap_or_else(|e| e.into_inner());
+        // Backpressure: OCR pode levar segundos por imagem. Não crie uma thread
+        // por captura nem deixe uma fila infinita se muitas imagens forem copiadas.
+        if queue.len() >= OCR_QUEUE_MAX {
+            if let Some(discarded) = queue.pop_front() {
+                pending.remove(&discarded);
+                ocr_urgent_ids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&discarded);
+                log("ocr: fila cheia; descartando a solicitação mais antiga");
+            }
+        }
+        if explicit {
+            ocr_urgent_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone());
+        }
+        queue.push_back(id);
+    }
+    iniciar_ocr_worker(app);
+}
+
+static OCR_WORKER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static OCR_QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+static OCR_PENDING_IDS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+static OCR_URGENT_IDS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+const OCR_QUEUE_MAX: usize = 512;
+
+fn ocr_queue() -> &'static Mutex<std::collections::VecDeque<String>> {
+    OCR_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn ocr_pending_ids() -> &'static Mutex<std::collections::HashSet<String>> {
+    OCR_PENDING_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn ocr_urgent_ids() -> &'static Mutex<std::collections::HashSet<String>> {
+    OCR_URGENT_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Um consumidor único substitui as threads que antes ficavam esperando vagas
+/// do pool. O backfill também é sequencial; assim, capturas rápidas não deixam
+/// centenas de threads de OCR dormindo por até 20 segundos.
+fn iniciar_ocr_worker(app: AppHandle) {
+    if OCR_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        win32::thread_below_normal();
+        loop {
+            let next = {
+                let mut queue = ocr_queue().lock().unwrap_or_else(|e| e.into_inner());
+                let urgent = ocr_urgent_ids().lock().unwrap_or_else(|e| e.into_inner());
+                let position = queue.iter().position(|queued| urgent.contains(queued));
+                position
+                    .and_then(|index| queue.remove(index))
+                    .or_else(|| queue.pop_front())
+            };
+            let Some(id) = next else { break };
+            while visible_now(&app)
+                && !ocr_urgent_ids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&id)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+            ocr_urgent_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            if let Some(_slot) = acquire_job(20_000) {
+                ocr_one(&app, &id);
+            }
+            ocr_pending_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+        OCR_WORKER_RUNNING.store(false, Ordering::SeqCst);
+        if !ocr_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            iniciar_ocr_worker(app);
+        }
     });
 }
 
@@ -1071,7 +1273,9 @@ fn ocr_one(app: &AppHandle, id: &str) -> bool {
     let bytes = {
         let state = app.state::<AppState>();
         let store = lock_store(&state.store);
-        let has_image = store.get(id).is_some_and(|e| e.has_image);
+        let has_image = store
+            .get(id)
+            .is_some_and(|e| e.has_image && e.ocr_text.is_none());
         if !has_image {
             return false;
         }
@@ -1135,6 +1339,21 @@ fn start_ocr_backfill(app: AppHandle, ids: Vec<String>) {
 /// Indexa com OCR todas as imagens que ainda não têm texto reconhecido.
 // ---- Limite de trabalhos de indexação em paralelo (OCR/link/miniatura) ------
 static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static THUMB_WORKER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static THUMB_QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<String>>> =
+    std::sync::OnceLock::new();
+static THUMB_PENDING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+const THUMB_QUEUE_MAX: usize = 32;
+
+fn thumb_queue() -> &'static Mutex<std::collections::VecDeque<String>> {
+    THUMB_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn thumb_pending() -> &'static Mutex<std::collections::HashSet<String>> {
+    THUMB_PENDING.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
 
 struct JobGuard;
 impl Drop for JobGuard {
@@ -1162,56 +1381,118 @@ fn acquire_job(ms: u64) -> Option<JobGuard> {
 /// selecionado, nunca para o histórico inteiro.
 #[tauri::command]
 fn thumb_entry(app: AppHandle, _state: State<AppState>, id: String) {
+    {
+        let mut pending = thumb_pending().lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.insert(id.clone()) {
+            return;
+        }
+        let mut queue = thumb_queue().lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= THUMB_QUEUE_MAX {
+            if let Some(discarded) = queue.pop_front() {
+                pending.remove(&discarded);
+            }
+        }
+        queue.push_back(id);
+    }
+    iniciar_thumb_worker(app);
+}
+
+/// Um único consumidor processa miniaturas. Antes, cada mudança rápida de
+/// seleção criava uma thread que podia esperar 8 s por uma vaga; navegar por
+/// centenas de arquivos acumulava centenas de threads bloqueadas.
+fn iniciar_thumb_worker(app: AppHandle) {
+    if THUMB_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
-        let Some(_slot) = acquire_job(8_000) else {
-            return;
-        };
-        let st = app.state::<AppState>();
-        let path = {
-            let store = lock_store(&st.store);
-            let Some(e) = store.get(&id) else { return };
-            if e.has_thumb {
-                return;
+        loop {
+            let next = thumb_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some(id) = next else { break };
+            if let Some(_slot) = acquire_job(30_000) {
+                gerar_thumb(&app, &id);
             }
-            if !matches!(
-                e.kind.as_str(),
-                "file" | "files" | "pdf" | "video" | "audio"
-            ) {
-                return;
-            }
-            let Some(p) = e.paths.first().cloned() else {
-                return;
-            };
-            if !std::path::Path::new(&p).is_file() {
-                return;
-            }
-            p
-        };
-        let tmp = std::env::temp_dir().join(format!(
-            "rayclip-thumb-{}-{}.png",
-            linkmeta::short_hash(&path),
-            std::process::id()
-        ));
-        let Some(_png) = thumbs::file_thumb(std::path::Path::new(&path), &tmp, 512) else {
-            log(&format!("thumb: sem miniatura para {path}"));
-            return;
-        };
-        let bytes = std::fs::read(&tmp).unwrap_or_default();
-        let _ = std::fs::remove_file(&tmp);
-        if bytes.is_empty() {
-            return;
+            thumb_pending()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         }
+        THUMB_WORKER_RUNNING.store(false, Ordering::SeqCst);
+        if !thumb_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
         {
-            let state = app.state::<AppState>();
-            let mut store = lock_store(&state.store);
-            store.put_thumb(&id, &bytes);
+            iniciar_thumb_worker(app);
         }
-        log(&format!("thumb: {path}"));
-        notify_changed(&app);
     });
 }
 
-/// Busca os metadados do site para uma entrada de link (uma única vez).
+fn gerar_thumb(app: &AppHandle, id: &str) {
+    let st = app.state::<AppState>();
+    let path = {
+        let store = lock_store(&st.store);
+        let Some(e) = store.get(id) else { return };
+        if e.has_thumb
+            || !matches!(
+                e.kind.as_str(),
+                "file" | "files" | "pdf" | "video" | "audio"
+            )
+        {
+            return;
+        }
+        let Some(p) = e.paths.first().cloned() else {
+            return;
+        };
+        if !std::path::Path::new(&p).is_file() {
+            return;
+        }
+        p
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "rayclip-thumb-{}-{}.png",
+        linkmeta::short_hash(&path),
+        std::process::id()
+    ));
+    let Some(_png) = thumbs::file_thumb(std::path::Path::new(&path), &tmp, 512) else {
+        log(&format!("thumb: sem miniatura para {path}"));
+        return;
+    };
+    let bytes = std::fs::read(&tmp).unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    if bytes.is_empty() {
+        return;
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(&state.store);
+        store.put_thumb(id, &bytes);
+    }
+    log(&format!("thumb: {path}"));
+    notify_changed(app);
+}
+
+static LINK_WORKER_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static LINK_QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<(String, bool)>>> =
+    std::sync::OnceLock::new();
+static LINK_PENDING_IDS: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+const LINK_QUEUE_MAX: usize = 64;
+
+fn link_queue() -> &'static Mutex<std::collections::VecDeque<(String, bool)>> {
+    LINK_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn link_pending_ids() -> &'static Mutex<std::collections::HashSet<String>> {
+    LINK_PENDING_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Enfileira metadados sem criar uma thread por link. Cada requisição de rede
+/// pode levar vários segundos; threads que esperavam `acquire_job` acumulavam
+/// em picos de capturas e podiam degradar o processo inteiro.
 fn run_link_for(app: AppHandle, id: String, forcar: bool) {
     let state = app.state::<AppState>();
     let (links_on, offline) = {
@@ -1222,102 +1503,140 @@ fn run_link_for(app: AppHandle, id: String, forcar: bool) {
     if !links_on || offline {
         return;
     }
+    {
+        let mut pending = link_pending_ids().lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.insert(id.clone()) {
+            return;
+        }
+        let mut queue = link_queue().lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= LINK_QUEUE_MAX {
+            if let Some((discarded, _)) = queue.pop_front() {
+                pending.remove(&discarded);
+                log("link: fila cheia; descartando a solicitação mais antiga");
+            }
+        }
+        queue.push_back((id, forcar));
+    }
+    iniciar_link_worker(app);
+}
+
+fn iniciar_link_worker(app: AppHandle) {
+    if LINK_WORKER_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     std::thread::spawn(move || {
-        let Some(_slot) = acquire_job(30_000) else {
-            return;
-        };
-        let url = {
-            let state = app.state::<AppState>();
-            let store = lock_store(&state.store);
-            match store.get(&id) {
-                Some(e) if e.kind == "link" => e.text.clone().unwrap_or_else(|| e.title.clone()),
-                _ => return,
+        loop {
+            let next = link_queue()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop_front();
+            let Some((id, forcar)) = next else { break };
+            if let Some(_slot) = acquire_job(30_000) {
+                buscar_metadados_link(&app, &id, forcar);
             }
-        };
-        if url.trim().is_empty() {
-            log("link: url vazia");
-            return;
+            link_pending_ids()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
         }
-        // Já tem metadados? Só resolve o ícone (o cache por host evita rede).
-        // Exceção: metadados sem título de página (site bloqueou, página só de
-        // JS) ainda não tentados — esses valem uma nova ida à rede, senão a
-        // linha fica para sempre mostrando a URL crua.
-        let (media, tem_meta, falta_titulo) = {
-            let state = app.state::<AppState>();
-            let store = lock_store(&state.store);
-            let entry = store.get(&id);
-            let falta = entry
-                .as_ref()
-                .and_then(|e| e.link.as_ref())
-                .map(|l| {
-                    // Falta título **ou** capa conta como incompleto: uma prévia
-                    // sem imagem é justamente o que o usuário vê como errado.
-                    let sem_titulo = l
-                        .title
-                        .as_deref()
-                        .map(linkmeta::titulo_ruim)
-                        .unwrap_or(true);
-                    let sem_capa = l.image_path.is_none();
-                    (sem_titulo || sem_capa)
-                        && (!l.tried
-                            || l.fetch_v.unwrap_or(0) < linkmeta::FETCH_VERSION)
-                })
-                .unwrap_or(false);
-            (
-                store.media_dir(),
-                entry.is_some_and(|e| e.link.is_some()),
-                falta,
-            )
-        };
-        if tem_meta && !falta_titulo && !forcar {
-            if let Some(icon) = linkmeta::favicon_url(&media, &url) {
-                let state = app.state::<AppState>();
-                let mut store = lock_store(&state.store);
-                if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
-                    if let Some(l) = e.link.as_mut() {
-                        l.icon = Some(icon);
-                    }
-                    let e = e.clone();
-                    store.touch(&e);
-                }
-                log(&format!("link: icone de {url}"));
-                notify_changed(&app);
-            }
-            return;
-        }
-        log(&format!("link: buscando {url}"));
-        let media = {
-            let state = app.state::<AppState>();
-            let store = lock_store(&state.store);
-            store.media_dir()
-        };
-        // Página inacessível (403, timeout) não deixa a linha genérica: fica com
-        // o host e o favicon do domínio, e não é mais re-tentada a cada abertura.
-        let meta = linkmeta::fetch(&url, &media).unwrap_or_else(|| {
-            log(&format!("link: sem metadados para {url} (minimo)"));
-            linkmeta::minimal(&url, &media)
-        });
+        LINK_WORKER_RUNNING.store(false, Ordering::SeqCst);
+        if !link_queue()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
         {
+            iniciar_link_worker(app);
+        }
+    });
+}
+
+/// Busca os metadados de um link (executada pelo consumidor único da fila).
+fn buscar_metadados_link(app: &AppHandle, id: &str, forcar: bool) {
+    let url = {
+        let state = app.state::<AppState>();
+        let store = lock_store(&state.store);
+        match store.get(id) {
+            Some(e) if e.kind == "link" => e.text.clone().unwrap_or_else(|| e.title.clone()),
+            _ => return,
+        }
+    };
+    if url.trim().is_empty() {
+        log("link: url vazia");
+        return;
+    }
+    // Já tem metadados? Só resolve o ícone (o cache por host evita rede).
+    // Exceção: metadados sem título de página (site bloqueou, página só de
+    // JS) ainda não tentados — esses valem uma nova ida à rede.
+    let (media, tem_meta, falta_titulo) = {
+        let state = app.state::<AppState>();
+        let store = lock_store(&state.store);
+        let entry = store.get(id);
+        let falta = entry
+            .as_ref()
+            .and_then(|e| e.link.as_ref())
+            .map(|l| {
+                let sem_titulo = l
+                    .title
+                    .as_deref()
+                    .map(linkmeta::titulo_ruim)
+                    .unwrap_or(true);
+                let sem_capa = l.image_path.is_none();
+                (sem_titulo || sem_capa)
+                    && (!l.tried || l.fetch_v.unwrap_or(0) < linkmeta::FETCH_VERSION)
+            })
+            .unwrap_or(false);
+        (
+            store.media_dir(),
+            entry.is_some_and(|e| e.link.is_some()),
+            falta,
+        )
+    };
+    if tem_meta && !falta_titulo && !forcar {
+        if let Some(icon) = linkmeta::favicon_url(&media, &url) {
             let state = app.state::<AppState>();
             let mut store = lock_store(&state.store);
-            let mut touched: Vec<Entry> = Vec::new();
-            for e in store.entries.iter_mut() {
-                let same_id = e.id == id;
-                let same_url = e.kind == "link"
-                    && e.link.is_none()
-                    && e.text.as_deref().map(str::trim) == Some(url.as_str());
-                if same_id || same_url {
-                    e.link = Some(meta.clone());
-                    touched.push(e.clone());
+            if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
+                if let Some(l) = e.link.as_mut() {
+                    l.icon = Some(icon);
                 }
+                let e = e.clone();
+                store.touch(&e);
             }
-            for e in &touched {
-                store.touch(e);
+            log(&format!("link: icone de {url}"));
+            notify_changed(app);
+        }
+        return;
+    }
+    log(&format!("link: buscando {url}"));
+    let media = {
+        let state = app.state::<AppState>();
+        let store = lock_store(&state.store);
+        store.media_dir()
+    };
+    let meta = linkmeta::fetch(&url, &media).unwrap_or_else(|| {
+        log(&format!("link: sem metadados para {url} (minimo)"));
+        linkmeta::minimal(&url, &media)
+    });
+    {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(&state.store);
+        let mut touched: Vec<Entry> = Vec::new();
+        for e in store.entries.iter_mut() {
+            let same_id = e.id == id;
+            let same_url = e.kind == "link"
+                && e.link.is_none()
+                && e.text.as_deref().map(str::trim) == Some(url.as_str());
+            if same_id || same_url {
+                e.link = Some(meta.clone());
+                touched.push(e.clone());
             }
         }
-        log(&format!("link: metadados de {url}"));
-        notify_changed(&app);
-    });
+        for e in &touched {
+            store.touch(e);
+        }
+    }
+    log(&format!("link: metadados de {url}"));
+    notify_changed(app);
 }
 
 /// Metadados de uma página que **só um navegador de verdade** lê.
@@ -1333,7 +1652,9 @@ fn run_link_for(app: AppHandle, id: String, forcar: bool) {
 /// congela o app se a janela principal estiver na tela.
 fn buscar_capa_webmeta(app: AppHandle, id: String, url: String, media: std::path::PathBuf) {
     let Some(candidatas) = webmeta::buscar(&app, &url) else {
-        log(&format!("webmeta: nada em {url} — marca como tentada (nao repete)"));
+        log(&format!(
+            "webmeta: nada em {url} — marca como tentada (nao repete)"
+        ));
         marcar_tentada(&app, &id);
         return;
     };
@@ -1342,7 +1663,9 @@ fn buscar_capa_webmeta(app: AppHandle, id: String, url: String, media: std::path
         candidatas.len()
     ));
     let Some((capa, video, gif)) = linkmeta::baixar_capa(&media, &url, &candidatas) else {
-        log(&format!("webmeta: nenhuma capa baixou de {url} — marca como tentada"));
+        log(&format!(
+            "webmeta: nenhuma capa baixou de {url} — marca como tentada"
+        ));
         marcar_tentada(&app, &id);
         return;
     };
@@ -1363,7 +1686,10 @@ fn buscar_capa_webmeta(app: AppHandle, id: String, url: String, media: std::path
         let Some(e) = pronto else { return };
         store.touch(&e);
     }
-    log(&format!("webmeta: capa de {url} ({})", if video { "video" } else { "imagem" }));
+    log(&format!(
+        "webmeta: capa de {url} ({})",
+        if video { "video" } else { "imagem" }
+    ));
     notify_changed(&app);
 }
 
@@ -1431,7 +1757,12 @@ fn tentar_capas_pendentes(app: AppHandle) {
                 let store = lock_store(&state.store);
                 let url = store
                     .get(&id)
-                    .and_then(|e| e.link.as_ref().and_then(|l| l.url.clone()).or_else(|| e.text.clone()))
+                    .and_then(|e| {
+                        e.link
+                            .as_ref()
+                            .and_then(|l| l.url.clone())
+                            .or_else(|| e.text.clone())
+                    })
                     .unwrap_or_default();
                 (url, store.media_dir())
             };
@@ -1493,73 +1824,78 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
 
 /// Quantos links ainda não têm metadados (indexa os antigos ao abrir).
 #[tauri::command]
-fn link_pending(app: AppHandle, state: State<AppState>) -> usize {
-    // Duas filas: (1) quem só precisa do ícone (rápido, cache por host);
-    // (2) quem nunca teve metadados (vai à rede, com timeout). Antes, uma fila
-    // única cheia de URLs bloqueadas consumia as vagas e nunca chegava ao ícone.
-    let (so_icone, sem_meta, sem_titulo): (Vec<String>, Vec<String>, Vec<String>) = {
-        let store = lock_store(&state.store);
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        let mut c = Vec::new();
-        for e in store.entries.iter().filter(|e| e.kind == "link") {
-            match &e.link {
-                Some(l) if l.icon.is_none() => a.push(e.id.clone()),
-                Some(l) => {
-                    let sem = l
-                        .title
-                        .as_deref()
-                        .map(linkmeta::titulo_ruim)
-                        .unwrap_or(true);
-                    let sem_capa = l.image_path.is_none();
-                    if (sem || sem_capa)
-                        && (!l.tried || l.fetch_v.unwrap_or(0) < linkmeta::FETCH_VERSION)
+async fn link_pending(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        // Duas filas: (1) quem só precisa do ícone (rápido, cache por host);
+        // (2) quem nunca teve metadados (vai à rede, com timeout). Antes, uma fila
+        // única cheia de URLs bloqueadas consumia as vagas e nunca chegava ao ícone.
+        let (so_icone, sem_meta, sem_titulo): (Vec<String>, Vec<String>, Vec<String>) = {
+            let store = lock_store(&state.store);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            let mut c = Vec::new();
+            for e in store.entries.iter().filter(|e| e.kind == "link") {
+                match &e.link {
+                    Some(l) if l.icon.is_none() => a.push(e.id.clone()),
+                    Some(l) => {
+                        let sem = l
+                            .title
+                            .as_deref()
+                            .map(linkmeta::titulo_ruim)
+                            .unwrap_or(true);
+                        let sem_capa = l.image_path.is_none();
+                        if (sem || sem_capa)
+                            && (!l.tried || l.fetch_v.unwrap_or(0) < linkmeta::FETCH_VERSION)
+                        {
+                            c.push(e.id.clone());
+                        }
+                    }
+                    None => b.push(e.id.clone()),
+                }
+            }
+            a.truncate(24);
+            b.truncate(6);
+            c.truncate(4);
+            (a, b, c)
+        };
+        let ids: Vec<String> = so_icone
+            .into_iter()
+            .chain(sem_meta)
+            .chain(sem_titulo)
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            run_link_for(app.clone(), id, false);
+        }
+
+        // Segunda passada: links que ficaram **sem capa** (download recusado, 429,
+        // site lento). Cada um é tentado uma vez por execução do app — assim uma
+        // prévia vazia se conserta sozinha sem virar tráfego a cada abertura.
+        if n == 0 {
+            let pendentes: Vec<String> = {
+                let store = lock_store(&state.store);
+                let mut ja = capa_tentadas().lock().unwrap_or_else(|e| e.into_inner());
+                let mut v: Vec<String> = Vec::new();
+                for e in store.entries.iter().filter(|e| e.kind == "link") {
+                    if e.link.as_ref().is_some_and(|l| l.image_path.is_none())
+                        && !ja.contains(&e.id)
                     {
-                        c.push(e.id.clone());
+                        ja.insert(e.id.clone());
+                        v.push(e.id.clone());
                     }
                 }
-                None => b.push(e.id.clone()),
+                v.truncate(3);
+                v
+            };
+            for id in pendentes {
+                run_link_for(app.clone(), id, true);
             }
         }
-        a.truncate(24);
-        b.truncate(6);
-        c.truncate(4);
-        (a, b, c)
-    };
-    let ids: Vec<String> = so_icone
-        .into_iter()
-        .chain(sem_meta)
-        .chain(sem_titulo)
-        .collect();
-    let n = ids.len();
-    for id in ids {
-        run_link_for(app.clone(), id, false);
-    }
-
-    // Segunda passada: links que ficaram **sem capa** (download recusado, 429,
-    // site lento). Cada um é tentado uma vez por execução do app — assim uma
-    // prévia vazia se conserta sozinha sem virar tráfego a cada abertura.
-    if n == 0 {
-        let pendentes: Vec<String> = {
-            let store = lock_store(&state.store);
-            let mut ja = capa_tentadas().lock().unwrap_or_else(|e| e.into_inner());
-            let mut v: Vec<String> = Vec::new();
-            for e in store.entries.iter().filter(|e| e.kind == "link") {
-                if e.link.as_ref().is_some_and(|l| l.image_path.is_none())
-                    && !ja.contains(&e.id)
-                {
-                    ja.insert(e.id.clone());
-                    v.push(e.id.clone());
-                }
-            }
-            v.truncate(3);
-            v
-        };
-        for id in pendentes {
-            run_link_for(app.clone(), id, true);
-        }
-    }
-    n
+        n
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Ids que já tiveram a capa re-tentada nesta execução do app.
@@ -1582,124 +1918,146 @@ fn link_entry(app: AppHandle, state: State<AppState>, id: String) -> bool {
 }
 
 #[tauri::command]
-fn ocr_pending(app: AppHandle, state: State<AppState>) -> usize {
-    if !ocr::disponivel() {
-        log("ocr_pending: motor de OCR indisponivel neste Windows");
-        return 0;
-    }
-    let ids: Vec<String> = {
-        let store = lock_store(&state.store);
-        store
-            .entries
-            .iter()
-            .filter(|e| e.kind == "image" && e.ocr_text.is_none())
-            .map(|e| e.id.clone())
-            .collect()
-    };
-    let total = ids.len();
-    if cfg!(debug_assertions) {
-        log(&format!("ocr_pending: {total} imagens sem texto"));
-    }
-    start_ocr_backfill(app, ids);
-    total
+async fn ocr_pending(app: AppHandle) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !ocr::disponivel() {
+            log("ocr_pending: motor de OCR indisponivel neste Windows");
+            return 0;
+        }
+        let ids: Vec<String> = {
+            let state = app.state::<AppState>();
+            let store = lock_store(&state.store);
+            store
+                .entries
+                .iter()
+                .filter(|e| e.kind == "image" && e.ocr_text.is_none())
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        let total = ids.len();
+        if cfg!(debug_assertions) {
+            log(&format!("ocr_pending: {total} imagens sem texto"));
+        }
+        start_ocr_backfill(app, ids);
+        total
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn ocr_entry(app: AppHandle, id: String) {
-    run_ocr_for(app, id);
+    run_ocr_for(app, id, true);
 }
 
 /// A interface só pode dizer "nenhum texto" quando o Windows **tem** OCR.
 /// Sem o componente, a resposta honesta é que o recurso não existe aqui.
 #[tauri::command]
-fn ocr_disponivel() -> bool {
-    ocr::disponivel()
+async fn ocr_disponivel() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(ocr::disponivel)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn copy_ocr_text(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
-    let text = {
-        let store = lock_store(&state.store);
-        store.get(&id).and_then(|e| e.ocr_text.clone())
-    }
-    .ok_or_else(|| "no OCR text".to_string())?;
-    let _guard = clipboard_win::Clipboard::new_attempts(6).map_err(|e| e.to_string())?;
-    clipboard_win::formats::Unicode
-        .write_clipboard(&text)
-        .map_err(|e| e.to_string())?;
-    notify_changed(&app);
-    Ok(())
+async fn copy_ocr_text(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let text = {
+            let store = lock_store(&state.store);
+            store.get(&id).and_then(|e| e.ocr_text.clone())
+        }
+        .ok_or_else(|| "no OCR text".to_string())?;
+        let _guard = clipboard_win::Clipboard::new_attempts(6).map_err(|e| e.to_string())?;
+        clipboard_win::formats::Unicode
+            .write_clipboard(&text)
+            .map_err(|e| e.to_string())?;
+        notify_changed(&app);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Quantos itens existem no histórico do Raycast (para o botão do Settings).
 #[tauri::command]
-fn raycast_import_count() -> usize {
-    import::default_dir()
-        .map(|d| import::count(&d))
-        .unwrap_or(0)
+async fn raycast_import_count() -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        import::default_dir()
+            .map(|d| import::count(&d))
+            .unwrap_or(0)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Importa o histórico do Raycast para o banco cifrado do Rayclip.
 #[tauri::command]
-fn import_raycast(
-    app: AppHandle,
-    state: State<AppState>,
-    path: Option<String>,
-) -> Result<usize, String> {
-    let dir = match path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => import::default_dir().ok_or_else(|| {
-            "Raycast history not found (%LOCALAPPDATA%\\Raycast\\clipboard)".to_string()
-        })?,
-    };
-    if !dir.is_dir() {
-        return Err("folder not found".into());
-    }
-    // Se o histórico do Raycast for maior que o limite atual, aumenta o limite
-    // (senão a importação seria cortada na hora).
-    let need = import::count(&dir);
-    {
-        let mut store = lock_store(&state.store);
-        if !store.encrypted {
-            return Err("encrypted database is not available".into());
-        }
-        let mut cfg = lock_settings(&state.settings).clone();
-        if need > store.max_entries {
-            let target = [100usize, 300, 500, 1000, 2000, 5000]
-                .into_iter()
-                .find(|n| *n >= need)
-                .unwrap_or(5000);
-            cfg.max_entries = target;
-            store.max_entries = target;
-            if let Err(e) = cfg.save(&app) {
-                log(&format!("import: nao salvou o limite novo: {e}"));
-            } else {
-                log(&format!("import: limite do historico -> {target}"));
-                let _ = app.emit("settings:changed", ());
-            }
-            *lock_settings(&state.settings) = cfg;
-        }
-    }
-    let handle = app.clone();
-    let total = {
-        let mut store = lock_store(&state.store);
-        let mut last = 0usize;
-        let mut progress = |done: usize, total: usize| {
-            if done == total || done % 100 == 0 {
-                log(&format!("import: {done}/{total}"));
-            }
-            last = total;
+async fn import_raycast(app: AppHandle, path: Option<String>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = match path {
+            Some(p) => std::path::PathBuf::from(p),
+            None => import::default_dir().ok_or_else(|| {
+                "Raycast history not found (%LOCALAPPDATA%\\Raycast\\clipboard)".to_string()
+            })?,
         };
-        import::run(&handle, &mut store, &dir, &mut progress);
-        last
-    };
-    notify_changed(&app);
-    Ok(total)
+        if !dir.is_dir() {
+            return Err("folder not found".into());
+        }
+        // Se o histórico do Raycast for maior que o limite atual, aumenta o limite
+        // (senão a importação seria cortada na hora).
+        let need = import::count(&dir);
+        {
+            let mut store = lock_store(&state.store);
+            if !store.encrypted {
+                return Err("encrypted database is not available".into());
+            }
+            let mut cfg = lock_settings(&state.settings).clone();
+            if need > store.max_entries {
+                let target = [100usize, 300, 500, 1000, 2000, 5000]
+                    .into_iter()
+                    .find(|n| *n >= need)
+                    .unwrap_or(5000);
+                cfg.max_entries = target;
+                store.max_entries = target;
+                if let Err(e) = cfg.save(&app) {
+                    log(&format!("import: nao salvou o limite novo: {e}"));
+                } else {
+                    log(&format!("import: limite do historico -> {target}"));
+                    let _ = app.emit("settings:changed", ());
+                }
+                *lock_settings(&state.settings) = cfg;
+            }
+        }
+        let handle = app.clone();
+        let total = {
+            let mut store = lock_store(&state.store);
+            let mut last = 0usize;
+            let mut progress = |done: usize, total: usize| {
+                if done == total || done % 100 == 0 {
+                    log(&format!("import: {done}/{total}"));
+                }
+                last = total;
+            };
+            import::run(&handle, &mut store, &dir, &mut progress);
+            last
+        };
+        notify_changed(&app);
+        Ok(total)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_entries(state: State<AppState>) -> Vec<Entry> {
-    entries_now(&state)
+async fn list_entries(app: AppHandle) -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        entries_now(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Filtro + busca + paginação **no Rust** (§8.44).
@@ -1708,58 +2066,65 @@ fn list_entries(state: State<AppState>) -> Vec<Entry> {
 /// cada atualização) e filtrava em JS. Aqui só sai o que vai aparecer, e a
 /// projeção (`html`/`rtf` fora, texto cortado) é feita apenas nos casados.
 #[tauri::command]
-fn search_entries(
-    state: State<AppState>,
+async fn search_entries(
+    app: AppHandle,
     query: Option<String>,
     filter: Option<String>,
     offset: Option<usize>,
     limit: Option<usize>,
 ) -> Result<serde_json::Value, String> {
-    let t0 = std::time::Instant::now();
-    let q = query.unwrap_or_default();
-    let f = filter.unwrap_or_else(|| "all".to_string());
-    let off = offset.unwrap_or(0);
-    let lim = limit.unwrap_or(200).clamp(1, 2000);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let t0 = std::time::Instant::now();
+        let q = query.unwrap_or_default();
+        let f = filter.unwrap_or_else(|| "all".to_string());
+        let off = offset.unwrap_or(0);
+        let lim = limit.unwrap_or(200).clamp(1, 2000);
 
-    let store = lock_store(&state.store);
-    let db = store.db().ok_or_else(|| "banco nao esta aberto".to_string())?;
-    // Ordenação de origem (fixados na mão, depois recência) vinda do banco.
-    let mut base: Vec<Entry> = store
-        .entries
-        .iter()
-        .filter(|e| search::matches_filter(e, &f))
-        .map(projeta_entry)
-        .collect();
-    drop(db);
-    drop(store);
+        let store = lock_store(&state.store);
+        let db = store
+            .db()
+            .ok_or_else(|| "banco nao esta aberto".to_string())?;
+        // Ordenação de origem (fixados na mão, depois recência) vinda do banco.
+        let mut base: Vec<Entry> = store
+            .entries
+            .iter()
+            .filter(|e| search::matches_filter(e, &f))
+            .map(projeta_entry)
+            .collect();
+        drop(db);
+        drop(store);
 
-    base.sort_by(|a, b| {
-        b.pinned.cmp(&a.pinned).then_with(|| {
-            if a.pinned {
-                a.pin_order.cmp(&b.pin_order)
-            } else {
-                b.created_at.cmp(&a.created_at)
-            }
-        })
-    });
+        base.sort_by(|a, b| {
+            b.pinned.cmp(&a.pinned).then_with(|| {
+                if a.pinned {
+                    a.pin_order.cmp(&b.pin_order)
+                } else {
+                    b.created_at.cmp(&a.created_at)
+                }
+            })
+        });
 
-    let (itens, total) = search::filtrar(base, &q, &f, off, lim);
-    let bytes = serde_json::to_string(&itens).map(|s| s.len()).unwrap_or(0);
-    log(&format!(
-        "busca: q={:?} filtro={} offset={} -> {} de {} itens, {} KB, {} ms",
-        q,
-        f,
-        off,
-        itens.len(),
-        total,
-        bytes / 1024,
-        t0.elapsed().as_millis()
-    ));
-    Ok(serde_json::json!({
-        "items": itens,
-        "total": total,
-        "ms": t0.elapsed().as_millis(),
-    }))
+        let (itens, total) = search::filtrar(base, &q, &f, off, lim);
+        let bytes = serde_json::to_string(&itens).map(|s| s.len()).unwrap_or(0);
+        log(&format!(
+            "busca: q={:?} filtro={} offset={} -> {} de {} itens, {} KB, {} ms",
+            q,
+            f,
+            off,
+            itens.len(),
+            total,
+            bytes / 1024,
+            t0.elapsed().as_millis()
+        ));
+        Ok(serde_json::json!({
+            "items": itens,
+            "total": total,
+            "ms": t0.elapsed().as_millis(),
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Projeção enxuta de uma entrada para a lista (a mesma do `entries_now`).
@@ -1802,22 +2167,27 @@ fn projeta_entry(e: &Entry) -> Entry {
 /// `secure_delete = ON` as páginas apagadas já foram zeradas; o que sobra é
 /// arquivo grande demais, não conteúdo.
 #[tauri::command]
-fn compact_db(state: State<AppState>) -> Result<serde_json::Value, String> {
-    let caminho = {
-        let store = lock_store(&state.store);
-        store.db_file()
-    };
-    let antes = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
-    {
-        let store = lock_store(&state.store);
-        let db = store
-            .db()
-            .ok_or_else(|| "banco nao esta aberto".to_string())?;
-        db.exec("VACUUM").map_err(|e| format!("vacuum: {e}"))?;
-    }
-    let depois = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
-    log(&format!("compact_db: {antes} -> {depois} bytes"));
-    Ok(serde_json::json!({ "before": antes, "after": depois }))
+async fn compact_db(app: AppHandle) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let caminho = {
+            let store = lock_store(&state.store);
+            store.db_file()
+        };
+        let antes = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
+        {
+            let store = lock_store(&state.store);
+            let db = store
+                .db()
+                .ok_or_else(|| "banco nao esta aberto".to_string())?;
+            db.exec("VACUUM").map_err(|e| format!("vacuum: {e}"))?;
+        }
+        let depois = std::fs::metadata(&caminho).map(|m| m.len()).unwrap_or(0);
+        log(&format!("compact_db: {antes} -> {depois} bytes"));
+        Ok(serde_json::json!({ "before": antes, "after": depois }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn copy_entry_inner(
@@ -1871,13 +2241,13 @@ fn reusa_entrada(app: &AppHandle, id: &str) {
 }
 
 #[tauri::command]
-fn copy_entry(
-    app: AppHandle,
-    state: State<AppState>,
-    id: String,
-    plain_text: bool,
-) -> Result<(), String> {
-    copy_entry_inner(&app, &state, &id, plain_text)
+async fn copy_entry(app: AppHandle, id: String, plain_text: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        copy_entry_inner(&app, &state, &id, plain_text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Arquivos no disco de uma entrada, para **entregar como arquivo**
@@ -1942,63 +2312,67 @@ fn arquivos_da_entrada(
 
 /// Cola várias entradas em sequência (a ordem do vetor é a ordem da colagem).
 #[tauri::command]
-fn paste_many(
+async fn paste_many(
     app: AppHandle,
-    state: State<AppState>,
     ids: Vec<String>,
     plain_text: bool,
     keep_open: Option<bool>,
 ) -> Result<usize, String> {
-    if ids.is_empty() {
-        return Err("nothing selected".into());
-    }
-    let target = state.last_foreground.load(Ordering::SeqCst);
-    let count = ids.len();
-    log(&format!("paste_many n={count} target_hwnd={target}"));
-
-    copy_entry_inner(&app, &state, &ids[0], plain_text)?;
-    let _ = app.emit("clipboard:pasted", ());
-
-    let keep_open = keep_open.unwrap_or_else(|| {
-        app.state::<AppState>()
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep_open_after_paste
-    });
-    if keep_open {
-        std::thread::sleep(Duration::from_millis(45));
-    } else if let Some(win) = app.get_webview_window("main") {
-        // Esconde já (ShowWindow direto), como na colagem simples: o Windows
-        // devolve o foco ao app anterior e a primeira colagem sai na hora.
-        set_shown(false);
-        win32::hide_now(main_hwnd(&app));
-        let handle_win = win.clone();
-        std::thread::spawn(move || {
-            let _ = handle_win.hide();
-        });
-    }
-
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let _trava = lock_paste();
-        for (i, id) in ids.iter().enumerate() {
-            if i > 0 {
-                let state = handle.state::<AppState>();
-                if let Err(e) = copy_entry_inner(&handle, &state, id, plain_text) {
-                    log(&format!("paste_many copy {id}: {e}"));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(90));
-            }
-            paste_with_retry(target);
-            if i + 1 < count {
-                std::thread::sleep(Duration::from_millis(300));
-            }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if ids.is_empty() {
+            return Err("nothing selected".into());
         }
-        let _ = handle.emit("clipboard:multi-pasted", count);
-    });
-    Ok(count)
+        let target = state.last_foreground.load(Ordering::SeqCst);
+        let count = ids.len();
+        log(&format!("paste_many n={count} target_hwnd={target}"));
+
+        copy_entry_inner(&app, &state, &ids[0], plain_text)?;
+        let _ = app.emit("clipboard:pasted", ());
+
+        let keep_open = keep_open.unwrap_or_else(|| {
+            app.state::<AppState>()
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep_open_after_paste
+        });
+        if keep_open {
+            std::thread::sleep(Duration::from_millis(45));
+        } else if let Some(win) = app.get_webview_window("main") {
+            // Esconde já (ShowWindow direto), como na colagem simples: o Windows
+            // devolve o foco ao app anterior e a primeira colagem sai na hora.
+            set_shown(false);
+            win32::hide_now(main_hwnd(&app));
+            let handle_win = win.clone();
+            std::thread::spawn(move || {
+                let _ = handle_win.hide();
+            });
+        }
+
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let _trava = lock_paste();
+            for (i, id) in ids.iter().enumerate() {
+                if i > 0 {
+                    let state = handle.state::<AppState>();
+                    if let Err(e) = copy_entry_inner(&handle, &state, id, plain_text) {
+                        log(&format!("paste_many copy {id}: {e}"));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(90));
+                }
+                paste_with_retry(target);
+                if i + 1 < count {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+            let _ = handle.emit("clipboard:multi-pasted", count);
+        });
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Cola **vários arquivos de uma vez**: uma escrita de `CF_HDROP` com todos os
@@ -2008,90 +2382,94 @@ fn paste_many(
 /// Usado quando a seleção é só arquivo/imagem (o frontend decide); seleção
 /// misturada continua pelo caminho de texto.
 #[tauri::command]
-fn paste_files(
+async fn paste_files(
     app: AppHandle,
-    state: State<AppState>,
     ids: Vec<String>,
     keep_open: Option<bool>,
 ) -> Result<usize, String> {
-    if ids.is_empty() {
-        return Err("nothing selected".into());
-    }
-    let target = state.last_foreground.load(Ordering::SeqCst);
-    let mut caminhos: Vec<String> = Vec::new();
-    for id in &ids {
-        let (entry, imagem, dir) = {
-            let store = lock_store(&state.store);
-            let Some(e) = store.get(id).cloned() else {
-                return Err("entry not found".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if ids.is_empty() {
+            return Err("nothing selected".into());
+        }
+        let target = state.last_foreground.load(Ordering::SeqCst);
+        let mut caminhos: Vec<String> = Vec::new();
+        for id in &ids {
+            let (entry, imagem, dir) = {
+                let store = lock_store(&state.store);
+                let Some(e) = store.get(id).cloned() else {
+                    return Err("entry not found".into());
+                };
+                let img = if e.has_image {
+                    store.image_bytes(id)
+                } else {
+                    None
+                };
+                (e, img, store.dir.clone())
             };
-            let img = if e.has_image {
-                store.image_bytes(id)
-            } else {
-                None
-            };
-            (e, img, store.dir.clone())
-        };
-        match arquivos_da_entrada(&entry, imagem, &dir, id) {
-            Ok(ps) => caminhos.extend(ps.iter().map(|p| p.to_string_lossy().to_string())),
-            Err(e) => {
-                // Nada de colar metade da seleção sem avisar.
-                log(&format!("paste_files: {id} sem arquivo ({e})"));
-                return Err(e);
+            match arquivos_da_entrada(&entry, imagem, &dir, id) {
+                Ok(ps) => caminhos.extend(ps.iter().map(|p| p.to_string_lossy().to_string())),
+                Err(e) => {
+                    // Nada de colar metade da seleção sem avisar.
+                    log(&format!("paste_files: {id} sem arquivo ({e})"));
+                    return Err(e);
+                }
             }
         }
-    }
-    let count = caminhos.len();
-    log(&format!("paste_files n={count} target_hwnd={target}"));
+        let count = caminhos.len();
+        log(&format!("paste_files n={count} target_hwnd={target}"));
 
-    {
-        use clipboard_win::formats;
-        let _guard = clipboard_win::Clipboard::new_attempts(8).map_err(|e| e.to_string())?;
-        formats::FileList
-            .write_clipboard(&caminhos[..])
-            .map_err(|e| e.to_string())?;
-    }
-    // Nossa própria escrita não pode re-entrar no histórico.
-    {
-        let seq = win32::sequence_number();
-        let mut g = lock_ignores(&state.ignore_sequences);
-        g.push(seq);
-        let extra = g.len().saturating_sub(8);
-        g.drain(..extra);
-    }
-    // Vão para o topo, mantendo a ordem da seleção.
-    for id in ids.iter().rev() {
-        reusa_entrada(&app, id);
-    }
-    notify_changed(&app);
-    let _ = app.emit("clipboard:pasted", ());
+        {
+            use clipboard_win::formats;
+            let _guard = clipboard_win::Clipboard::new_attempts(8).map_err(|e| e.to_string())?;
+            formats::FileList
+                .write_clipboard(&caminhos[..])
+                .map_err(|e| e.to_string())?;
+        }
+        // Nossa própria escrita não pode re-entrar no histórico.
+        {
+            let seq = win32::sequence_number();
+            let mut g = lock_ignores(&state.ignore_sequences);
+            g.push(seq);
+            let extra = g.len().saturating_sub(8);
+            g.drain(..extra);
+        }
+        // Vão para o topo, mantendo a ordem da seleção.
+        for id in ids.iter().rev() {
+            reusa_entrada(&app, id);
+        }
+        notify_changed(&app);
+        let _ = app.emit("clipboard:pasted", ());
 
-    let keep_open = keep_open.unwrap_or_else(|| {
-        app.state::<AppState>()
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep_open_after_paste
-    });
-    if keep_open {
-        std::thread::sleep(Duration::from_millis(45));
-    } else if let Some(win) = app.get_webview_window("main") {
-        // Mesmo caminho da colagem simples: esconde já e o foco volta sozinho.
-        set_shown(false);
-        win32::hide_now(main_hwnd(&app));
-        let handle_win = win.clone();
-        std::thread::spawn(move || {
-            let _ = handle_win.hide();
+        let keep_open = keep_open.unwrap_or_else(|| {
+            app.state::<AppState>()
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep_open_after_paste
         });
-    }
+        if keep_open {
+            std::thread::sleep(Duration::from_millis(45));
+        } else if let Some(win) = app.get_webview_window("main") {
+            // Mesmo caminho da colagem simples: esconde já e o foco volta sozinho.
+            set_shown(false);
+            win32::hide_now(main_hwnd(&app));
+            let handle_win = win.clone();
+            std::thread::spawn(move || {
+                let _ = handle_win.hide();
+            });
+        }
 
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let _trava = lock_paste();
-        paste_with_retry(target);
-        let _ = handle.emit("clipboard:multi-pasted", count);
-    });
-    Ok(count)
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let _trava = lock_paste();
+            paste_with_retry(target);
+            let _ = handle.emit("clipboard:multi-pasted", count);
+        });
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Bytes da imagem de uma entrada (o conteúdo fica no banco cifrado).
@@ -2109,6 +2487,23 @@ fn image_bytes_of(state: &AppState, id: &str) -> Result<(Vec<u8>, bool), String>
         .ok_or_else(|| "image data is missing".to_string())?;
     let is_gif = entry.gif || bytes.starts_with(b"GIF8");
     Ok((bytes, is_gif))
+}
+
+/// Executa os diálogos COM no thread principal do Tauri. O processamento que
+/// vem depois (descriptografia, encode e I/O) pode ir para uma blocking thread.
+async fn dialog_on_main_thread<F>(app: AppHandle, dialog: F) -> Result<Option<String>, String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(dialog());
+    })
+    .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 fn encode_image(bytes: &[u8], is_gif: bool, path: &str, ext: &str) -> Result<(), String> {
@@ -2157,16 +2552,20 @@ fn encode_image(bytes: &[u8], is_gif: bool, path: &str, ext: &str) -> Result<(),
 /// "Save as…" para **qualquer** entrada (imagem, texto, link, arquivo), com o
 /// diálogo do Windows já filtrado pela extensão escolhida.
 #[tauri::command]
-fn save_entry_as(
+async fn save_entry_as(
     app: AppHandle,
-    state: State<AppState>,
     id: String,
     format: String,
 ) -> Result<Option<String>, String> {
-    let entry = {
-        let store = lock_store(&state.store);
-        store.get(&id).cloned()
-    }
+    let app_dados = app.clone();
+    let id_dados = id.clone();
+    let entry = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_dados.state::<AppState>();
+        let entry = lock_store(&state.store).get(&id_dados).cloned();
+        entry
+    })
+    .await
+    .map_err(|e| e.to_string())?
     .ok_or_else(|| "entry not found".to_string())?;
     let ext = normalize_ext(&format, &entry);
     if !entry.has_image && entry.text.is_none() && entry.paths.is_empty() {
@@ -2174,41 +2573,69 @@ fn save_entry_as(
     }
     let default_name = format!("{}.{ext}", file_stem(&entry, 1));
 
-    state.dialog_open.store(true, Ordering::SeqCst);
+    app.state::<AppState>()
+        .dialog_open
+        .store(true, Ordering::SeqCst);
     let _guard = DialogGuard(app.clone());
-    let Some(path) = win32::save_dialog(&default_name, &ext, "Save as") else {
+    let nome_dialogo = default_name.clone();
+    let ext_dialogo = ext.clone();
+    let Some(path) = dialog_on_main_thread(app.clone(), move || {
+        win32::save_dialog(&nome_dialogo, &ext_dialogo, "Save as")
+    })
+    .await?
+    else {
         return Ok(None);
     };
-    let (bytes, is_gif) = {
-        let store = lock_store(&state.store);
-        let img = if entry.has_image {
-            store.image_bytes(&id)
+    // A proteção é necessária somente enquanto o diálogo nativo está aberto.
+    // Não mantenha o auto-hide bloqueado durante encode/cópia de arquivos grandes.
+    drop(_guard);
+    let app_dados = app.clone();
+    let id_dados = id.clone();
+    let path_dados = path.clone();
+    let ext_dados = ext.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_dados.state::<AppState>();
+        let bytes = if entry.has_image {
+            let store = lock_store(&state.store);
+            store.image_bytes(&id_dados)
         } else {
             None
         };
-        let gif = entry.gif || img.as_deref().is_some_and(|b| b.starts_with(b"GIF8"));
-        (img, gif)
-    };
-    write_entry_as(
-        &entry,
-        bytes.as_deref(),
-        is_gif,
-        std::path::Path::new(&path),
-        &ext,
-    )?;
+        let is_gif = entry.gif || bytes.as_deref().is_some_and(|b| b.starts_with(b"GIF8"));
+        write_entry_as(
+            &entry,
+            bytes.as_deref(),
+            is_gif,
+            std::path::Path::new(&path_dados),
+            &ext_dados,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log(&format!("save_entry_as {id} -> {path} ({ext})"));
     Ok(Some(path))
 }
 
 /// Salva a imagem da entrada como PNG/JPEG/WEBP/BMP/GIF usando o diálogo do Windows.
 #[tauri::command]
-fn save_image_as(
+async fn save_image_as(
     app: AppHandle,
-    state: State<AppState>,
     id: String,
     format: String,
 ) -> Result<Option<String>, String> {
-    let (bytes, is_gif) = image_bytes_of(&state, &id)?;
+    let app_dados = app.clone();
+    let id_dados = id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_dados.state::<AppState>();
+        let store = lock_store(&state.store);
+        match store.get(&id_dados) {
+            None => Err("entry not found".to_string()),
+            Some(entry) if !entry.has_image => Err("this entry has no image".to_string()),
+            Some(_) => Ok(()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let fmt = format.to_lowercase();
     let ext = match fmt.as_str() {
         "jpg" | "jpeg" => "jpg",
@@ -2220,12 +2647,32 @@ fn save_image_as(
     let default_name = format!("Rayclip {}.{ext}", chrono_label());
 
     // Enquanto o diálogo nativo estiver aberto nada pode esconder a janela.
-    state.dialog_open.store(true, Ordering::SeqCst);
+    app.state::<AppState>()
+        .dialog_open
+        .store(true, Ordering::SeqCst);
     let _guard = DialogGuard(app.clone());
-    let Some(path) = win32::save_dialog(&default_name, ext, "Save image as") else {
+    let titulo = String::from("Save image as");
+    let ext_dialogo = String::from(ext);
+    let nome_dialogo = default_name.clone();
+    let Some(path) = dialog_on_main_thread(app.clone(), move || {
+        win32::save_dialog(&nome_dialogo, &ext_dialogo, &titulo)
+    })
+    .await?
+    else {
         return Ok(None); // usuário cancelou
     };
-    encode_image(&bytes, is_gif, &path, ext)?;
+    drop(_guard);
+    let app_dados = app.clone();
+    let id_dados = id.clone();
+    let path_dados = path.clone();
+    let ext_dados = ext.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app_dados.state::<AppState>();
+        let (bytes, is_gif) = image_bytes_of(&state, &id_dados)?;
+        encode_image(&bytes, is_gif, &path_dados, &ext_dados)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log(&format!("save_image_as {id} -> {path} ({ext})"));
     Ok(Some(path))
 }
@@ -2236,8 +2683,8 @@ fn save_image_as(
 /// desenvolvimento: em release a porta fica fechada (a interface nunca chama;
 /// quem escreve arquivo em release é sempre pelo diálogo do Windows).
 #[tauri::command]
-fn save_image_to(
-    state: State<AppState>,
+async fn save_image_to(
+    app: AppHandle,
     id: String,
     path: String,
     format: String,
@@ -2245,7 +2692,6 @@ fn save_image_to(
     if !cfg!(debug_assertions) {
         return Err("save_image_to is a development-only command".into());
     }
-    let (bytes, is_gif) = image_bytes_of(&state, &id)?;
     let fmt = format.to_lowercase();
     let ext = match fmt.as_str() {
         "jpg" | "jpeg" => "jpg",
@@ -2254,7 +2700,14 @@ fn save_image_to(
         "gif" => "gif",
         _ => "png",
     };
-    encode_image(&bytes, is_gif, &path, ext)?;
+    let path_dados = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (bytes, is_gif) = image_bytes_of(&state, &id)?;
+        encode_image(&bytes, is_gif, &path_dados, ext)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(path)
 }
 
@@ -2306,7 +2759,13 @@ fn drag_file_stem(entry: &crate::store::Entry) -> String {
         {
             let limpo: String = nome
                 .chars()
-                .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { ' ' } else { c })
+                .map(|c| {
+                    if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             let nome = limpo.split_whitespace().collect::<Vec<_>>().join(" ");
             if !nome.is_empty() {
@@ -2376,15 +2835,10 @@ fn file_stem(entry: &crate::store::Entry, index: usize) -> String {
     }
     // Nomes de dispositivo reservados do Win32: "CON", "NUL", "COM1"...
     // recusados mesmo com extensao ("CON.txt"). Prefixo "_" resolve.
-    let base = name
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
-        "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
     if RESERVED.contains(&base.as_str()) {
         format!("_{name}")
@@ -2418,6 +2872,11 @@ fn write_entry_as(
             return std::fs::write(path, bytes).map_err(|e| e.to_string());
         }
         return encode_image(bytes, is_gif, &path.to_string_lossy(), ext);
+    }
+    // A entrada pode ter sido removida enquanto o diálogo estava aberto. Não
+    // transforme uma imagem sem payload em um arquivo de texto vazio.
+    if entry.has_image {
+        return Err("image data is missing".into());
     }
     // Entrada de arquivo (PDF, vídeo, doc): copia os bytes originais. Antes só
     // copiava quando a extensão batia; com "Save as TXT" num PDF caía no ramo
@@ -2506,37 +2965,53 @@ fn write_items(state: &AppState, items: &[SaveItem], dir: &str) -> Result<Vec<St
 /// "Save as…" com **várias** entradas: escolhe uma pasta e grava uma lista de
 /// arquivos, cada um no formato que o usuário escolheu na UI.
 #[tauri::command]
-fn save_many(
-    app: AppHandle,
-    state: State<AppState>,
-    items: Vec<SaveItem>,
-) -> Result<Option<Vec<String>>, String> {
+async fn save_many(app: AppHandle, items: Vec<SaveItem>) -> Result<Option<Vec<String>>, String> {
     if items.is_empty() {
         return Err("nothing selected".into());
     }
     // Mantém a janela viva enquanto o seletor de pasta estiver aberto.
-    state.dialog_open.store(true, Ordering::SeqCst);
+    app.state::<AppState>()
+        .dialog_open
+        .store(true, Ordering::SeqCst);
     let _guard = DialogGuard(app.clone());
-    let Some(dir) = win32::pick_folder("Choose a folder for the selected items") else {
+    let Some(dir) = dialog_on_main_thread(app.clone(), || {
+        win32::pick_folder("Choose a folder for the selected items")
+    })
+    .await?
+    else {
         log("save_many: cancelado pelo usuário");
         return Ok(None);
     };
-    let written = write_items(&state, &items, &dir)?;
+    drop(_guard);
+    let app_dados = app.clone();
+    let dir_dados = dir.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_dados.state::<AppState>();
+        write_items(&state, &items, &dir_dados)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log(&format!("save_many n={} dir={dir}", written.len()));
     Ok(Some(written))
 }
 
 /// Mesmo salvamento sem diálogo (usado nos testes automatizados).
 #[tauri::command]
-fn save_many_to(
-    state: State<AppState>,
+async fn save_many_to(
+    app: AppHandle,
     items: Vec<SaveItem>,
     dir: String,
 ) -> Result<Vec<String>, String> {
     if !cfg!(debug_assertions) {
         return Err("save_many_to is a development-only command".into());
     }
-    let written = write_items(&state, &items, &dir)?;
+    let dir_dados = dir.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        write_items(&state, &items, &dir_dados)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     log(&format!("save_many_to n={} dir={dir}", written.len()));
     Ok(written)
 }
@@ -2558,43 +3033,47 @@ fn chrono_label() -> String {
 }
 
 #[tauri::command]
-fn paste_entry(
+async fn paste_entry(
     app: AppHandle,
-    state: State<AppState>,
     id: String,
     plain_text: bool,
     keep_open: Option<bool>,
 ) -> Result<(), String> {
-    let target = state.last_foreground.load(Ordering::SeqCst);
-    log(&format!("paste_entry id={id} target_hwnd={target}"));
-    let t0 = std::time::Instant::now();
-    copy_entry(app.clone(), state, id, plain_text)?;
-    log(&format!("paste_entry: copiado em {:?}", t0.elapsed()));
-    // Deixa a barrinha pintar o status verde antes de esconder a janela.
-    let _ = app.emit("clipboard:pasted", ());
-    let keep_open = keep_open.unwrap_or_else(|| {
-        app.state::<AppState>()
-            .settings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep_open_after_paste
-    });
-    if !keep_open {
-        // Esconde imediatamente: o Windows devolve o foco ao app anterior e a
-        // thread de colagem espera esse instante (sem `sleep` fixo).
-        if let Some(win) = app.get_webview_window("main") {
-            hide_fast(&win, main_hwnd(&app));
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let target = state.last_foreground.load(Ordering::SeqCst);
+        log(&format!("paste_entry id={id} target_hwnd={target}"));
+        let t0 = std::time::Instant::now();
+        copy_entry_inner(&app, &state, &id, plain_text)?;
+        log(&format!("paste_entry: copiado em {:?}", t0.elapsed()));
+        // Deixa a barrinha pintar o status verde antes de esconder a janela.
+        let _ = app.emit("clipboard:pasted", ());
+        let keep_open = keep_open.unwrap_or_else(|| {
+            app.state::<AppState>()
+                .settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep_open_after_paste
+        });
+        if !keep_open {
+            // Esconde imediatamente: o Windows devolve o foco ao app anterior e a
+            // thread de colagem espera esse instante (sem `sleep` fixo).
+            if let Some(win) = app.get_webview_window("main") {
+                hide_fast(&win, main_hwnd(&app));
+            }
         }
-    }
-    std::thread::spawn(move || {
-        let _trava = lock_paste();
-        if keep_open {
-            // A janela continua aberta: dá um instante para o painel pintar.
-            std::thread::sleep(Duration::from_millis(45));
-        }
-        paste_with_retry(target);
-    });
-    Ok(())
+        std::thread::spawn(move || {
+            let _trava = lock_paste();
+            if keep_open {
+                // A janela continua aberta: dá um instante para o painel pintar.
+                std::thread::sleep(Duration::from_millis(45));
+            }
+            paste_with_retry(target);
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Resposta das mutações (fixar, renomear, editar, apagar).
@@ -2610,16 +3089,8 @@ struct Mudanca {
     total: usize,
 }
 
-fn mudanca(state: &AppState, removed: usize) -> Mudanca {
-    let total = lock_store(&state.store).entries.len();
-    Mudanca { removed, total }
-}
-
-/// Mesma resposta, mas com o total que já está na mão **dentro** do lock.
-///
-/// Chamar `mudanca()` de dentro de `lock_store` trava tudo: o mutex do store não
-/// é reentrante (aconteceu de verdade no primeiro teste do §8.46 — o app
-/// congelou e o `delete_recent` nunca respondeu).
+/// Monta a resposta com o total já conhecido enquanto o lock está adquirido;
+/// não tente readquirir o mutex do Store (ele não é reentrante).
 fn mudanca_com(removed: usize, total: usize) -> Mudanca {
     Mudanca { removed, total }
 }
@@ -2627,9 +3098,10 @@ fn mudanca_com(removed: usize, total: usize) -> Mudanca {
 /// Renomeia uma entrada (título escolhido pelo usuário). O título só é
 /// derivado do conteúdo na captura/importação, então o nome dado aqui fica.
 #[tauri::command]
-fn rename_entry(_app: AppHandle, state: State<AppState>, id: String, title: String) -> Mudanca {
-    let clean: String = title.trim().chars().take(300).collect();
-    {
+async fn rename_entry(app: AppHandle, id: String, title: String) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let clean: String = title.trim().chars().take(300).collect();
         let mut store = lock_store(&state.store);
         let changed = store.entries.iter_mut().find(|e| e.id == id).map(|e| {
             e.title = clean.clone();
@@ -2642,42 +3114,64 @@ fn rename_entry(_app: AppHandle, state: State<AppState>, id: String, title: Stri
                 e.id, e.kind, clean
             ));
         }
-    }
-    mudanca(&state, 0)
+        mudanca_com(0, store.entries.len())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn toggle_pin(_app: AppHandle, state: State<AppState>, id: String) -> Mudanca {
-    {
+async fn toggle_pin(app: AppHandle, id: String) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        store.toggle_pin(&id);
-    }
-    mudanca(&state, 0)
+        store.toggle_pin(&id)?;
+        Ok(mudanca_com(0, store.entries.len()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn set_entries_pinned(
+    app: AppHandle,
+    ids: Vec<String>,
+    pinned: bool,
+) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(&state.store);
+        store.set_pinned_many(&ids, pinned)?;
+        Ok(mudanca_com(0, store.entries.len()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Sobe (`up = true`) ou desce uma entrada dentro do grupo "Fixados".
 #[tauri::command]
-fn move_pinned(_app: AppHandle, state: State<AppState>, id: String, up: bool) -> Mudanca {
-    {
+async fn move_pinned(app: AppHandle, id: String, up: bool) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        let moved = store.move_pinned(&id, up);
+        let moved = store.move_pinned(&id, up)?;
         if !moved {
-            log(&format!("move_pinned {id} ignorado (nao fixado ou no limite)"));
+            log(&format!(
+                "move_pinned {id} ignorado (nao fixado ou no limite)"
+            ));
         }
-    }
-    mudanca(&state, 0)
+        Ok(mudanca_com(0, store.entries.len()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Troca o **conteúdo** de uma entrada (o título só muda se ainda era derivado
 /// do texto, mesma regra da captura). Usado por "Edit Content…".
 #[tauri::command]
-fn update_entry_content(
-    app: AppHandle,
-    state: State<AppState>,
-    id: String,
-    text: String,
-) -> Mudanca {
-    {
+async fn update_entry_content(app: AppHandle, id: String, text: String) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         let snap = match store.entries.iter_mut().find(|e| e.id == id) {
             Some(e) => {
@@ -2686,7 +3180,12 @@ fn update_entry_content(
                 // O hash acompanha o conteúdo, senão recopiar o texto editado
                 // criaria uma entrada paralela em vez de reusar esta.
                 e.hash = crate::capture::hash_of(&["text", text.as_str()]);
-                if e.title == old_title && (e.kind == "text" || e.kind == "link" || e.kind == "email" || e.kind == "color") {
+                if e.title == old_title
+                    && (e.kind == "text"
+                        || e.kind == "link"
+                        || e.kind == "email"
+                        || e.kind == "color")
+                {
                     e.title = crate::capture::one_line(&text);
                 }
                 e.text = Some(text.clone());
@@ -2698,36 +3197,44 @@ fn update_entry_content(
             store.touch(&e);
             log(&format!("update_content {} ({} bytes)", e.id, e.size_bytes));
         }
-    }
-    notify_changed(&app);
-    mudanca(&state, 0)
+        let result = mudanca_com(0, store.entries.len());
+        drop(store);
+        notify_changed(&app);
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Escreve texto puro no clipboard (usado por "Copy Color as…" e afins).
 #[tauri::command]
-fn copy_text(state: State<AppState>, text: String) -> Result<(), String> {
-    crate::capture::write_plain_text(&text)?;
-    // Nossa própria cópia não volta como item novo do histórico.
-    {
+async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::capture::write_plain_text(&text)?;
+        // Nossa própria cópia não volta como item novo do histórico.
+        let state = app.state::<AppState>();
         let seq = win32::sequence_number();
         let mut g = lock_ignores(&state.ignore_sequences);
         g.push(seq);
         let extra = g.len().saturating_sub(8);
         g.drain(..extra);
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Apaga as entradas **não fixadas** copiadas nos últimos `minutes` minutos
 /// ("Delete Recent Entries…" do Raycast, que nunca toca nos fixados).
 #[tauri::command]
-fn delete_recent(_app: AppHandle, state: State<AppState>, minutes: u32) -> Mudanca {
-    let cutoff = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-        - (minutes as i64) * 60_000;
-    {
+async fn delete_recent(app: AppHandle, minutes: u32) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cutoff = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+            - (minutes as i64) * 60_000;
         let mut store = lock_store(&state.store);
         let doomed: Vec<String> = store
             .entries
@@ -2735,31 +3242,40 @@ fn delete_recent(_app: AppHandle, state: State<AppState>, minutes: u32) -> Mudan
             .filter(|e| !e.pinned && e.created_at >= cutoff)
             .map(|e| e.id.clone())
             .collect();
-        log(&format!("delete_recent {minutes}min -> {} entradas", doomed.len()));
+        log(&format!(
+            "delete_recent {minutes}min -> {} entradas",
+            doomed.len()
+        ));
         for id in &doomed {
             store.remove(id);
         }
         mudanca_com(doomed.len(), store.entries.len())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_entry(_app: AppHandle, state: State<AppState>, id: String) -> Mudanca {
-    log(&format!("delete_entry id={id}"));
-    {
+async fn delete_entry(app: AppHandle, id: String) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        log(&format!("delete_entry id={id}"));
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         let existia = store.entries.iter().any(|e| e.id == id);
         store.remove(&id);
         mudanca_com(if existia { 1 } else { 0 }, store.entries.len())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Apaga várias entradas de uma vez (uma única travada do store e uma única
 /// listagem de volta — apagar 200 itens um a um custava 200 payloads).
 #[tauri::command]
-fn delete_entries(_app: AppHandle, state: State<AppState>, ids: Vec<String>) -> Mudanca {
-    log(&format!("delete_entries n={}", ids.len()));
-    {
+async fn delete_entries(app: AppHandle, ids: Vec<String>) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        log(&format!("delete_entries n={}", ids.len()));
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         let antes = store.entries.len();
         for id in &ids {
@@ -2767,13 +3283,16 @@ fn delete_entries(_app: AppHandle, state: State<AppState>, ids: Vec<String>) -> 
         }
         let saiu = antes - store.entries.len();
         mudanca_com(saiu, store.entries.len())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn clear_entries(_app: AppHandle, state: State<AppState>, keep_pinned: bool) -> Mudanca {
-    log(&format!("clear_entries keep_pinned={keep_pinned}"));
-    {
+async fn clear_entries(app: AppHandle, keep_pinned: bool) -> Result<Mudanca, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        log(&format!("clear_entries keep_pinned={keep_pinned}"));
+        let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         let antes = store.entries.len();
         let kept: Vec<Entry> = store
@@ -2785,18 +3304,25 @@ fn clear_entries(_app: AppHandle, state: State<AppState>, keep_pinned: bool) -> 
         store.save();
         let saiu = antes - store.entries.len();
         mudanca_com(saiu, store.entries.len())
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Texto integral de uma entrada (a lista manda só os primeiros 16 KB).
 #[tauri::command]
-fn entry_text(state: State<AppState>, id: String) -> Option<String> {
-    let store = lock_store(&state.store);
-    store
-        .entries
-        .iter()
-        .find(|e| e.id == id)
-        .and_then(|e| e.text.clone())
+async fn entry_text(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = lock_store(&state.store);
+        store
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.text.clone())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Posição do ícone da bandeja na tela (para o teste automatizado clicar nele).
@@ -2824,19 +3350,25 @@ fn hide_window(app: AppHandle) {
 }
 
 #[tauri::command]
-fn reveal_path(path: String) {
-    use std::os::windows::process::CommandExt;
-    // Só revela caminhos que existem: `explorer` com argumento inválido abre a
-    // pasta Documentos e deixa uma janela extra na tela.
-    if !std::path::Path::new(&path).exists() {
-        log(&format!("reveal_path: nao existe: {path}"));
-        return;
-    }
-    let _ = std::process::Command::new("explorer")
-        .arg("/select,")
-        .arg(&path)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn();
+async fn reveal_path(path: String) -> Result<(), String> {
+    // `exists()` pode bloquear por bastante tempo em caminhos UNC/offline.
+    // Não execute sequer a verificação de existência no executor da UI.
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::os::windows::process::CommandExt;
+        if !std::path::Path::new(&path).exists() {
+            log(&format!("reveal_path: nao existe: {path}"));
+            return Ok(());
+        }
+        std::process::Command::new("explorer")
+            .arg("/select,")
+            .arg(&path)
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Abre link no navegador. Aceita **apenas** http/https/mailto: o conteúdo vem
@@ -2986,19 +3518,76 @@ fn resposta_midia_com(
 }
 
 #[tauri::command]
-fn open_url(url: String) -> Result<(), String> {
-    let u = url.trim();
-    let low = u.to_ascii_lowercase();
-    let ok =
-        low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:");
-    if !ok {
-        log(&format!("open_url: esquema recusado: {u}"));
-        return Err("Only http(s) and mailto links are opened".into());
-    }
-    if !win32::shell_open(u) {
-        return Err("Could not open the link".into());
-    }
-    Ok(())
+async fn open_url(url: String) -> Result<(), String> {
+    // ShellExecute pode aguardar DDE/ativação do navegador e não deve rodar no
+    // event loop do WebView2, especialmente quando o app está sob carga.
+    tauri::async_runtime::spawn_blocking(move || {
+        let u = url.trim();
+        let low = u.to_ascii_lowercase();
+        let ok =
+            low.starts_with("http://") || low.starts_with("https://") || low.starts_with("mailto:");
+        if !ok {
+            log(&format!("open_url: esquema recusado: {u}"));
+            return Err("Only http(s) and mailto links are opened".into());
+        }
+        if !win32::shell_open(u) {
+            return Err("Could not open the link".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn youtube_tool_status(app: AppHandle) -> Result<youtube::ToolStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || youtube::status(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn youtube_install_tools(
+    app: AppHandle,
+    include_ffmpeg: bool,
+) -> Result<youtube::ToolStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || youtube::install_tools(app, include_ffmpeg))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn youtube_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+    app.state::<AppState>()
+        .dialog_open
+        .store(true, Ordering::SeqCst);
+    let guard = DialogGuard(app.clone());
+    let folder = dialog_on_main_thread(app, || {
+        win32::pick_folder("Choose a folder for YouTube downloads")
+    })
+    .await?;
+    drop(guard);
+    Ok(folder)
+}
+
+#[tauri::command]
+async fn youtube_download(
+    app: AppHandle,
+    url: String,
+    mode: String,
+    quality: String,
+    folder: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || youtube::download(app, url, mode, quality, folder))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn youtube_cancel_download() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(youtube::cancel_download)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -3166,7 +3755,10 @@ fn show_window(app: &AppHandle) {
             }
             // Número medido em cada abertura: se a faixa não for (0, 0), é ali
             // que a barra clássica cabe.
-            log(&format!("moldura: faixa na abertura = {:?}", win32::faixa_nc(h.0 as isize)));
+            log(&format!(
+                "moldura: faixa na abertura = {:?}",
+                win32::faixa_nc(h.0 as isize)
+            ));
             win32::force_foreground(h.0 as isize);
         }
         let _ = app.emit("clipboard:focus", ());
@@ -3197,102 +3789,115 @@ fn vigia_estado(app: AppHandle) {
         // e antes ficava preso ao valor do arranque até reiniciar.
         let mut transparenciavista = sysinteg::windows_transparency();
         loop {
-        std::thread::sleep(Duration::from_secs(30));
-        // 1) Atalhos globais.
-        let guardados = ATALHOS_ATIVOS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some((mostrar, colar)) = guardados {
-            let gs = app.global_shortcut();
-            let perdidos: Vec<String> = [mostrar, colar]
-                .into_iter()
-                .filter(|c| !c.trim().is_empty() && !gs.is_registered(c.as_str()))
-                .collect();
-            if !perdidos.is_empty() {
-                log(&format!("vigia: atalho(s) perdido(s) {perdidos:?} -> reaplicando"));
-                let mut cfg = app
-                    .try_state::<AppState>()
-                    .map(|st| st.settings.lock().unwrap_or_else(|e| e.into_inner()).clone())
-                    .unwrap_or_default();
-                let avisos = apply_shortcuts(&app, &mut cfg);
-                log(&format!("vigia: atalhos reaplicados ({avisos:?})"));
+            std::thread::sleep(Duration::from_secs(30));
+            // 1) Atalhos globais.
+            let guardados = ATALHOS_ATIVOS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some((mostrar, colar)) = guardados {
+                let gs = app.global_shortcut();
+                let perdidos: Vec<String> = [mostrar, colar]
+                    .into_iter()
+                    .filter(|c| !c.trim().is_empty() && !gs.is_registered(c.as_str()))
+                    .collect();
+                if !perdidos.is_empty() {
+                    log(&format!(
+                        "vigia: atalho(s) perdido(s) {perdidos:?} -> reaplicando"
+                    ));
+                    let mut cfg = app
+                        .try_state::<AppState>()
+                        .map(|st| {
+                            st.settings
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        })
+                        .unwrap_or_default();
+                    let avisos = apply_shortcuts(&app, &mut cfg);
+                    log(&format!("vigia: atalhos reaplicados ({avisos:?})"));
+                }
             }
-        }
-        // 3) Efeitos de transparência do Windows mudaram por fora?
-        let agora_trans = sysinteg::windows_transparency();
-        if agora_trans != transparenciavista {
-            transparenciavista = agora_trans;
-            log(&format!(
+            // 3) Efeitos de transparência do Windows mudaram por fora?
+            let agora_trans = sysinteg::windows_transparency();
+            if agora_trans != transparenciavista {
+                transparenciavista = agora_trans;
+                log(&format!(
                 "vigia: efeitos de transparencia do Windows agora = {agora_trans} -> avisando a interface"
             ));
-            let _ = app.emit(
-                "system:transparency",
-                serde_json::json!({ "enabled": agora_trans }),
-            );
-            let _ = app.emit("settings:changed", ());
-        }
-
-        // 4) Pump da UI preso? (§8.86) O `WM_TIMER` de 1 Hz da subclassa
-        // alimenta `BOMBEIO_MS`. Atraso grande = thread da UI travada — a
-        // janela entra em "não respondendo", o DWM derruba o acrílico e os
-        // atalhos param de ser processados. Aqui: registrar o evento e dar
-        // um cutucão (`WM_NULL`) no pump; a recuperação do vidro/atalhos
-        // acontece pelos itens 1 e 2 assim que o pump voltar.
-        if let Some(win) = app.get_webview_window("main") {
-            if let Ok(h) = win.hwnd() {
-                let ultimo = win32::BOMBEIO_MS.load(std::sync::atomic::Ordering::Relaxed);
-                if ultimo > 0 {
-                    let agora = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let atraso = agora.saturating_sub(ultimo);
-                    if atraso > 15_000 {
-                        log(&format!(
-                            "vigia: pump da UI preso ha {atraso} ms -> WM_NULL e reavaliacao"
-                        ));
-                        unsafe {
-                            use windows_sys::Win32::Foundation::HWND;
-                            use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
-                            PostMessageW(h.0 as HWND, 0, 0, 0); // WM_NULL
-                        }
-                    }
-                }
+                let _ = app.emit(
+                    "system:transparency",
+                    serde_json::json!({ "enabled": agora_trans }),
+                );
+                let _ = app.emit("settings:changed", ());
             }
-        }
 
-        // 2) Vidro do DWM.
-        let quer_vidro = app
-            .try_state::<AppState>()
-            .map(|st| st.settings.lock().unwrap_or_else(|e| e.into_inner()).translucent)
-            .unwrap_or(false)
-            && sysinteg::windows_transparency();
-        if quer_vidro {
+            // 4) Pump da UI preso? (§8.86) O `WM_TIMER` de 1 Hz da subclassa
+            // alimenta `BOMBEIO_MS`. Atraso grande = thread da UI travada — a
+            // janela entra em "não respondendo", o DWM derruba o acrílico e os
+            // atalhos param de ser processados. Aqui: registrar o evento e dar
+            // um cutucão (`WM_NULL`) no pump; a recuperação do vidro/atalhos
+            // acontece pelos itens 1 e 2 assim que o pump voltar.
             if let Some(win) = app.get_webview_window("main") {
                 if let Ok(h) = win.hwnd() {
-                    // Consulta barata; a escrita (33 ms medidos) só quando o
-                    // DWM de fato largou o vidro. **Qualquer** valor que não
-                    // seja acrílico (3) conta como perdido — 1 (nenhum), 2
-                    // (Mica, que amostra o papel de parede) etc. `-1` é a
-                    // consulta falhando (Windows sem o atributo): aí não há o
-                    // que reaplicar, e o plano B legado já cobre.
-                    let tipo = win32::backdrop_tipo(h.0 as isize);
-                    if tipo != 3 && tipo != -1 {
-                        log("vigia: vidro perdido -> reaplicando o acrilico");
-                        let escuro = app
-                            .try_state::<AppState>()
-                            .map(|st| {
-                                st.settings.lock().unwrap_or_else(|e| e.into_inner()).theme != "light"
-                            })
-                            .unwrap_or(true);
-                        if agora_trans {
-                            win32::reaplica_vidro(h.0 as isize, escuro);
+                    let ultimo = win32::BOMBEIO_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if ultimo > 0 {
+                        let agora = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let atraso = agora.saturating_sub(ultimo);
+                        if atraso > 15_000 {
+                            log(&format!(
+                                "vigia: pump da UI preso ha {atraso} ms -> WM_NULL e reavaliacao"
+                            ));
+                            unsafe {
+                                use windows_sys::Win32::Foundation::HWND;
+                                use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+                                PostMessageW(h.0 as HWND, 0, 0, 0); // WM_NULL
+                            }
                         }
                     }
                 }
             }
-        }
+
+            // 2) Vidro do DWM.
+            let quer_vidro = app
+                .try_state::<AppState>()
+                .map(|st| {
+                    st.settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .translucent
+                })
+                .unwrap_or(false)
+                && sysinteg::windows_transparency();
+            if quer_vidro {
+                if let Some(win) = app.get_webview_window("main") {
+                    if let Ok(h) = win.hwnd() {
+                        // Consulta barata; a escrita (33 ms medidos) só quando o
+                        // DWM de fato largou o vidro. **Qualquer** valor que não
+                        // seja acrílico (3) conta como perdido — 1 (nenhum), 2
+                        // (Mica, que amostra o papel de parede) etc. `-1` é a
+                        // consulta falhando (Windows sem o atributo): aí não há o
+                        // que reaplicar, e o plano B legado já cobre.
+                        let tipo = win32::backdrop_tipo(h.0 as isize);
+                        if tipo != 3 && tipo != -1 {
+                            log("vigia: vidro perdido -> reaplicando o acrilico");
+                            let escuro = app
+                                .try_state::<AppState>()
+                                .map(|st| {
+                                    st.settings.lock().unwrap_or_else(|e| e.into_inner()).theme
+                                        != "light"
+                                })
+                                .unwrap_or(true);
+                            if agora_trans {
+                                win32::reaplica_vidro(h.0 as isize, escuro);
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
 }
@@ -3586,7 +4191,21 @@ fn click_outside(app: &AppHandle, target: isize) {
 /// (`SetWinEventHook`/`EVENT_SYSTEM_FOREGROUND`), que avisa no instante em que
 /// outro app vira primeiro plano. A decisão roda no próprio callback.
 fn start_foreground_hook(app: AppHandle) {
-    win32::on_foreground_change(move |fg| try_hide_now(&app, fg));
+    win32::on_foreground_change(move |fg| {
+        // EVENT_SYSTEM_FOREGROUND também dispara durante transições muito
+        // curtas do WebView2/Windows. Esconder dentro do callback fazia a
+        // janela sumir ocasionalmente enquanto o usuário navegava pela lista.
+        // Confirma que o mesmo destino continua em primeiro plano antes de
+        // aplicar a regra de esconder. Cliques fora continuam instantâneos
+        // pelo WH_MOUSE_LL em `start_click_hook`.
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(140));
+            if win32::foreground_hwnd() == fg {
+                try_hide_now(&app, fg);
+            }
+        });
+    });
 }
 
 /// Quem colocou o conteúdo no clipboard: nome amigável + ícone do app.
@@ -3664,10 +4283,10 @@ fn capture_cycle(app: &AppHandle) {
         let media_dir = lock_store(&state.store).media_dir();
         source_of_clipboard(&media_dir)
     };
-    let added = {
-        let store = lock_store(&state.store);
-        capture::build_entry(captured, &store, source, source_icon)
-    };
+    // Decodificar imagem/GIF e gerar poster pode levar centenas de ms. Não
+    // segure o mutex global do histórico durante esse trabalho: comandos da UI
+    // também precisam ler o Store.
+    let added = capture::build_entry(captured, source, source_icon);
     if let Some(built) = added {
         let capture::Built {
             entry,
@@ -3693,7 +4312,7 @@ fn capture_cycle(app: &AppHandle) {
                 let _ = app.emit("clipboard:new", ());
             }
             if is_image {
-                run_ocr_for(app.clone(), new_id.clone());
+                run_ocr_for(app.clone(), new_id.clone(), false);
             }
             run_link_for(app.clone(), new_id, false);
         }
@@ -3702,14 +4321,17 @@ fn capture_cycle(app: &AppHandle) {
 
 fn start_watcher(app: AppHandle) {
     LAST_SEQ.store(win32::sequence_number(), Ordering::SeqCst);
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    // Coalesce notificações: durante uma captura lenta, não precisamos enfileirar
+    // cada polling/evento individual. Um único sinal pendente basta para reler
+    // a sequência mais recente do clipboard e impede crescimento ilimitado da fila.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     // 1) Listener do Windows (`AddClipboardFormatListener`): avisa no **instante**
     //    da cópia. Era o que faltava: com polling de 320 ms, duas cópias
     //    seguidas na mesma janela de tempo perdiam a primeira para sempre.
     let tx_listener = tx.clone();
     win32::on_clipboard_change(move || {
-        let _ = tx_listener.send(());
+        let _ = tx_listener.try_send(());
     });
 
     // 2) Rede de segurança: se o listener não registrar (sistema antigo), o
@@ -3717,7 +4339,7 @@ fn start_watcher(app: AppHandle) {
     let tx_poll = tx.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(700));
-        let _ = tx_poll.send(());
+        let _ = tx_poll.try_send(());
     });
 
     // 3) Todo o trabalho pesado (ler clipboard, gerar imagem, gravar) acontece
@@ -3790,7 +4412,9 @@ fn cdp_pedida() -> Option<u16> {
         outro => match outro.parse::<u16>() {
             Ok(p) if p > 1024 => Some(p),
             _ => {
-                log(&format!("cdp: valor ignorado ({outro}); use 1 ou uma porta"));
+                log(&format!(
+                    "cdp: valor ignorado ({outro}); use 1 ou uma porta"
+                ));
                 None
             }
         },
@@ -3820,7 +4444,10 @@ fn cdp_pedida() -> Option<u16> {
 static ARGS_WEBVIEW2: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn args_webview2() -> Option<String> {
-    ARGS_WEBVIEW2.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    ARGS_WEBVIEW2
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn aplicar_cdp(contexto: &mut tauri::Context) {
@@ -3905,7 +4532,13 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         // Imagens saem do banco cifrado por aqui: `http://rayclip.localhost/img/<id>`
         // (Windows não aceita esquema próprio sem esse ".localhost").
-        .register_uri_scheme_protocol("rayclip", |ctx, request| {
+        .register_asynchronous_uri_scheme_protocol("rayclip", |ctx, request, responder| {
+            // Este callback é disparado pelo WebView2 no caminho crítico do
+            // renderer. Banco, disco e geração de miniaturas nunca devem rodar
+            // no event loop nativo: despacha o handler inteiro para uma thread.
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+            let response = (|| {
             use tauri::http::{Response, StatusCode};
             let path = request.uri().path().trim_start_matches('/').to_string();
             let mut parts = path.splitn(2, '/');
@@ -3934,7 +4567,7 @@ pub fn run() {
                     .collect();
                 let arquivo = format!("{nome}.png");
                 let valido = nome.starts_with("src-") && nome.len() > 4;
-                let media = media_dir_cacheada(ctx.app_handle());
+                let media = media_dir_cacheada(&app);
                 let bytes = if valido {
                     std::fs::read(media.join(&arquivo)).ok()
                 } else {
@@ -3958,7 +4591,7 @@ pub fn run() {
                     .chars()
                     .filter(|c| c.is_ascii_hexdigit())
                     .collect();
-                let caminho = media_dir_cacheada(ctx.app_handle()).join("covers").join(&key);
+                let caminho = media_dir_cacheada(&app).join("covers").join(&key);
                 // Sniff com **leitura parcial** (32 bytes): este handler roda no
                 // thread da UI — ler o arquivo inteiro (até 12 MB) em cada
                 // request de vídeo congelava a janela (§8.86).
@@ -4014,7 +4647,7 @@ pub fn run() {
             // caminho), e só sai daqui o que é vídeo/áudio conhecido.
             if kind == "video" || kind == "audio" {
                 let caminho = {
-                    let state = ctx.app_handle().state::<AppState>();
+                    let state = app.state::<AppState>();
                     let store = lock_store(&state.store);
                     store
                         .get(id)
@@ -4040,7 +4673,7 @@ pub fn run() {
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
                     .collect();
-                let media = media_dir_cacheada(ctx.app_handle());
+                let media = media_dir_cacheada(&app);
                 let path = media.join("fav").join(&host);
                 let bytes = std::fs::read(&path).ok();
                 if bytes.is_none() && !host.is_empty() {
@@ -4051,7 +4684,7 @@ pub fn run() {
                     // busca em thread de fundo e responde 404 já: a interface
                     // mostra a inicial do domínio e recarrega o ícone quando
                     // o evento `fav:ready` avisar que baixou.
-                    agendar_favicon(ctx.app_handle().clone(), host.clone());
+                    agendar_favicon(app.clone(), host.clone());
                     return Response::builder()
                         .status(StatusCode::NOT_FOUND)
                         .body(Vec::new())
@@ -4089,7 +4722,7 @@ pub fn run() {
             }
             let bytes = {
                 let t0 = std::time::Instant::now();
-                let state = ctx.app_handle().state::<AppState>();
+                let state = app.state::<AppState>();
                 let (cached, full) = {
                     let store = lock_store(&state.store);
                     match kind {
@@ -4148,6 +4781,9 @@ pub fn run() {
                     .body(Vec::new())
                     .unwrap_or_else(|_| Response::new(Vec::new())),
             }
+            })();
+            responder.respond(response);
+            });
         })
         .invoke_handler(tauri::generate_handler![
             list_entries,
@@ -4178,6 +4814,7 @@ pub fn run() {
             save_many,
             save_many_to,
             toggle_pin,
+            set_entries_pinned,
             move_pinned,
             update_entry_content,
             copy_text,
@@ -4192,6 +4829,11 @@ pub fn run() {
             entry_text,
             reveal_path,
             open_url,
+            youtube_tool_status,
+            youtube_install_tools,
+            youtube_pick_folder,
+            youtube_download,
+            youtube_cancel_download,
             update_check,
             update_install,
             get_settings,
@@ -4542,6 +5184,18 @@ mod arrasto {
         let tmp = std::env::temp_dir().join("rayclip-nao-existe-9999.bin");
         let _ = std::fs::remove_file(&tmp);
         assert!(caminho_de_arrasto(&tmp).is_err());
+    }
+
+    #[test]
+    fn payload_grande_e_recusado_antes_de_ser_lido() {
+        let tmp =
+            std::env::temp_dir().join(format!("rayclip-payload-grande-{}.bin", std::process::id()));
+        let file = std::fs::File::create(&tmp).unwrap();
+        file.set_len(MAX_ARRASTO + 1).unwrap();
+        drop(file);
+        let erro = read_drag_file(&tmp).unwrap_err();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(erro.contains("grande demais"));
     }
 
     /// Caminho de rede (`\\servidor\...) derruba o plugin de arrasto.

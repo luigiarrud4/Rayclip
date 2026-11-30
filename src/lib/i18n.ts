@@ -85,6 +85,38 @@ const PT: Record<string, string> = {
   "Could not rename": "Não foi possível renomear",
   "Entry deleted": "Entrada apagada",
   "{n} entries deleted": "{n} entradas apagadas",
+  "{n} entries pinned": "{n} entradas fixadas",
+  "{n} entries unpinned": "{n} entradas desafixadas",
+  "Pin {n} Entries": "Fixar {n} entradas",
+  "Unpin {n} Entries": "Desafixar {n} entradas",
+  "Pin operation failed - {msg}": "Falha ao fixar/desafixar — {msg}",
+  "Download from YouTube…": "Baixar do YouTube…",
+  "Download from YouTube": "Baixar do YouTube",
+  "Save a video or audio track to your computer": "Salve um vídeo ou faixa de áudio no computador",
+  "YouTube URL": "URL do YouTube",
+  "Download as": "Baixar como",
+  "Video (MP4 when possible)": "Vídeo (MP4 quando possível)",
+  "Audio (MP3)": "Áudio (MP3)",
+  "Maximum resolution": "Resolução máxima",
+  "Best available": "Melhor disponível",
+  "Choose where to save": "Escolha onde salvar",
+  "No folder selected": "Nenhuma pasta selecionada",
+  "Browse…": "Procurar…",
+  "Required tools not found": "Ferramentas necessárias não encontradas",
+  "Install these tools and add them to PATH, or place the executables together in the Rayclip app data tools folder.": "Instale essas ferramentas e adicione-as ao PATH, ou coloque os executáveis juntos na pasta tools dos dados do Rayclip.",
+  "Downloading…": "Baixando…",
+  "Cancel download": "Cancelar download",
+  "Cancelling…": "Cancelando…",
+  "No active download to cancel": "Não há download ativo para cancelar",
+  "Finished": "Concluído",
+  "Ready": "Pronto",
+  "ETA {time}": "Restante {time}",
+  "Only download videos you have permission to save. YouTube restrictions still apply.": "Baixe apenas vídeos que você tem autorização para salvar. As restrições do YouTube continuam valendo.",
+  "Download": "Baixar",
+  "YouTube download finished: {path}": "Download do YouTube concluído: {path}",
+  "YouTube download failed: {msg}": "Falha no download do YouTube: {msg}",
+  "YouTube download cancelled": "Download do YouTube cancelado",
+  Cancelled: "Cancelado",
   "Delete failed - {msg}": "Falha ao apagar — {msg}",
   "Image text copied": "Texto da imagem copiado",
   "Reading image…": "Lendo imagem…",
@@ -362,6 +394,18 @@ Object.assign(PT, {
   Data: "Dados",
   "Built with Tauri + React · no account, no telemetry":
     "Feito com Tauri + React · sem conta, sem telemetria",
+});
+
+Object.assign(PT, {
+  "Preparing dependency installation…": "Preparando a instalação das dependências…",
+  "Dependencies installed": "Dependências instaladas",
+  "Required tools not found": "Ferramentas necessárias não encontradas",
+  "Install the missing dependencies here. Rayclip uses Windows Package Manager and asks for no extra setup.":
+    "Instale aqui mesmo o que estiver faltando. O Rayclip usa o Gerenciador de Pacotes do Windows e não exige configuração adicional.",
+  "WinGet is not available. Install the tools manually and add them to PATH, or place the executables in this folder:":
+    "O WinGet não está disponível. Instale as ferramentas manualmente e adicione-as ao PATH, ou coloque os executáveis nesta pasta:",
+  "Install dependencies": "Instalar dependências",
+  "Installing dependencies…": "Instalando dependências…",
 });
 
 Object.assign(PT, {

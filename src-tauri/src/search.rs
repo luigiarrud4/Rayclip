@@ -27,10 +27,14 @@ pub fn fold(s: &str) -> String {
             'À'..='Å' | 'à'..='å' | 'Ā' | 'ā' | 'Ă' | 'ă' | 'Ą' | 'ą' => 'a',
             'Ç' | 'ç' | 'Ć' | 'ć' | 'Ĉ' | 'ĉ' | 'Ċ' | 'ċ' | 'Č' | 'č' => 'c',
             'Ď' | 'ď' | 'Đ' | 'đ' => 'd',
-            'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => 'e',
+            'È'..='Ë' | 'è'..='ë' | 'Ē' | 'ē' | 'Ĕ' | 'ĕ' | 'Ė' | 'ė' | 'Ę' | 'ę' | 'Ě' | 'ě' => {
+                'e'
+            }
             'Ĝ' | 'ĝ' | 'Ğ' | 'ğ' | 'Ġ' | 'ġ' | 'Ģ' | 'ģ' => 'g',
             'Ĥ' | 'ĥ' | 'Ħ' | 'ħ' => 'h',
-            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ' | 'Į' | 'į' | 'İ' | 'ı' => 'i',
+            'Ì'..='Ï' | 'ì'..='ï' | 'Ĩ' | 'ĩ' | 'Ī' | 'ī' | 'Ĭ' | 'ĭ' | 'Į' | 'į' | 'İ' | 'ı' => {
+                'i'
+            }
             'Ĵ' | 'ĵ' => 'j',
             'Ķ' | 'ķ' => 'k',
             'Ĺ' | 'ĺ' | 'Ļ' | 'ļ' | 'Ľ' | 'ľ' | 'Ŀ' | 'ŀ' | 'Ł' | 'ł' => 'l',
@@ -39,7 +43,20 @@ pub fn fold(s: &str) -> String {
             'Ŕ' | 'ŕ' | 'Ŗ' | 'ŗ' | 'Ř' | 'ř' => 'r',
             'Ś' | 'ś' | 'Ŝ' | 'ŝ' | 'Ş' | 'ş' | 'Š' | 'š' => 's',
             'Ţ' | 'ţ' | 'Ť' | 'ť' | 'Ŧ' | 'ŧ' => 't',
-            'Ù'..='Ü' | 'ù'..='ü' | 'Ũ' | 'ũ' | 'Ū' | 'ū' | 'Ŭ' | 'ŭ' | 'Ů' | 'ů' | 'Ű' | 'ű' | 'Ų' | 'ų' => 'u',
+            'Ù'..='Ü'
+            | 'ù'..='ü'
+            | 'Ũ'
+            | 'ũ'
+            | 'Ū'
+            | 'ū'
+            | 'Ŭ'
+            | 'ŭ'
+            | 'Ů'
+            | 'ů'
+            | 'Ű'
+            | 'ű'
+            | 'Ų'
+            | 'ų' => 'u',
             'Ŵ' | 'ŵ' => 'w',
             'Ý' | 'ý' | 'ÿ' | 'Ŷ' | 'ŷ' | 'Ÿ' => 'y',
             'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => 'z',
@@ -112,8 +129,7 @@ fn monta_campos(e: &Entry) -> Campos {
     }
 }
 
-fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>>
-{
+fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>>,
     > = std::sync::OnceLock::new();
@@ -169,7 +185,9 @@ pub fn matched_only_in_ocr(e: &Entry, q: &str) -> bool {
     if q.is_empty() {
         return false;
     }
-    let Some(ocr) = c.ocr.as_deref() else { return false };
+    let Some(ocr) = c.ocr.as_deref() else {
+        return false;
+    };
     !c.visiveis.iter().any(|f| f.contains(q)) && ocr.contains(q)
 }
 
