@@ -164,8 +164,9 @@ export default function App() {
       const itemsInicial = paginaAtual.items;
       let items = itemsInicial;
       if (keepSelection && sel && !items.some((e) => e.id === sel)) {
-        for (let i = 1; i < 3 && items.length < paginaAtual.total; i++) {
-          const next = await api.searchEntries(q, f, i * PAGE, PAGE);
+        let offset = items.length;
+        while (offset < paginaAtual.total) {
+          const next = await api.searchEntries(q, f, offset, PAGE);
           if (
             seq !== refreshSeq.current ||
             consulta.current.query !== q ||
@@ -174,6 +175,7 @@ export default function App() {
           if (next.items.length === 0) break;
           items = [...items, ...next.items];
           if (items.some((e) => e.id === sel)) break;
+          offset += next.items.length;
         }
       }
       setEntries(items);

@@ -1114,7 +1114,7 @@ pub fn foreground_is_self() -> bool {
         if fg.is_null() {
             return false;
         }
-        if pid_of(fg) == GetCurrentProcessId() {
+        if is_self_or_child(pid_of(fg)) {
             return true;
         }
         // Popups do WebView2 (dropdown de <select>, DevTools) não têm título e
@@ -1124,7 +1124,7 @@ pub fn foreground_is_self() -> bool {
             return true;
         }
         let owner = GetWindow(fg, GW_OWNER);
-        !owner.is_null() && pid_of(owner) == GetCurrentProcessId()
+        !owner.is_null() && is_self_or_child(pid_of(owner))
     }
 }
 
@@ -1150,14 +1150,14 @@ pub fn hwnd_is_foreign(h: isize) -> bool {
         if IsWindowVisible(fg) == 0 {
             return false; // janela fantasma (ex.: overlay que já fechou)
         }
-        if pid_of(fg) == GetCurrentProcessId() {
+        if is_self_or_child(pid_of(fg)) {
             return false;
         }
         if class_name(fg).starts_with("Chrome_WidgetWin") && title_of(fg).is_empty() {
             return false;
         }
         let owner = GetWindow(fg, GW_OWNER);
-        if !owner.is_null() && pid_of(owner) == GetCurrentProcessId() {
+        if !owner.is_null() && is_self_or_child(pid_of(owner)) {
             return false;
         }
         true
