@@ -305,26 +305,24 @@ impl Db {
         }
         let stmt = Stmt { h: handle };
         for (idx, p) in params.iter().enumerate() {
-            let i = (idx + 1) as c_int;
-            let rc = unsafe {
-                match p {
-                    Val::Null => sqlite3_bind_null(handle, i),
-                    Val::Int(v) => sqlite3_bind_int64(handle, i, *v),
-                    Val::Text(s) => sqlite3_bind_text(
-                        handle,
-                        i,
-                        s.as_ptr().cast(),
-                        s.len() as c_int,
-                        SQLITE_TRANSIENT,
-                    ),
-                    Val::Blob(b) => sqlite3_bind_blob(
-                        handle,
-                        i,
-                        b.as_ptr().cast(),
-                        b.len() as c_int,
-                        SQLITE_TRANSIENT,
-                    ),
+            let i = c_int::try_from(idx + 1).map_err(|_| "too many SQL parameters".to_string())?;
+            let rc = match p {
+                Val::Text(value) => {
+                    let len = c_int::try_from(value.len())
+                        .map_err(|_| "SQL text value exceeds SQLite's size limit".to_string())?;
+                    unsafe {
+                        sqlite3_bind_text(handle, i, value.as_ptr().cast(), len, SQLITE_TRANSIENT)
+                    }
                 }
+                Val::Blob(value) => {
+                    let len = c_int::try_from(value.len())
+                        .map_err(|_| "SQL blob value exceeds SQLite's size limit".to_string())?;
+                    unsafe {
+                        sqlite3_bind_blob(handle, i, value.as_ptr().cast(), len, SQLITE_TRANSIENT)
+                    }
+                }
+                Val::Null => unsafe { sqlite3_bind_null(handle, i) },
+                Val::Int(value) => unsafe { sqlite3_bind_int64(handle, i, *value) },
             };
             if rc != SQLITE_OK {
                 return Err(format!("bind {i}: {}", err_text(self.inner.h)));

@@ -32,9 +32,9 @@ type Arrasto = {
   link: boolean;
 };
 
-// Hover e mousedown podem coincidir; não peça nem decodifique o mesmo payload
-// duas vezes enquanto o primeiro invoke/fetch ainda está em voo.
-const payloadLoading = new Set<string>();
+// Hover, mousedown e início do gesto podem coincidir; compartilhe a mesma
+// requisição para não decodificar o payload duas vezes.
+const payloadRequests = new Map<string, Promise<Arrasto | null>>();
 
 /**
  * `true` enquanto um arrasto está em curso. A lista não pode ser re-renderizada
@@ -150,14 +150,14 @@ function arquivoProvavel(entry: Entry): boolean {
  * caminho. Nada é copiado para a memória do app, então um `.exe` de 25 MB (ou
  * 120 MB) chega inteiro.
  */
-async function arrastarArquivo(id: string) {
+async function arrastarArquivo(id: string, ids: string[] = [id]) {
   if (_arrastando) return;
   // Gesto rápido: o caminho pode não ter vindo no hover. Buscar aqui mesmo
   // (é só `is_file`, sem ler byte nenhum).
-  let caminhos = obterCaminhos(id);
+  let caminhos = ids.length === 1 ? obterCaminhos(id) : undefined;
   if (!caminhos?.length) {
     try {
-      const c = await carregarCaminhos(id);
+      const c = ids.length === 1 ? await carregarCaminhos(id) : await api.dragFilesMany(ids);
       if (c.length) {
         caminhos = c;
       }
@@ -168,14 +168,15 @@ async function arrastarArquivo(id: string) {
   }
   if (!caminhos?.length || _arrastando) return;
   _arrastando = true;
-  void api.dragStart();
   const fim = () => {
     if (!_arrastando) return;
     _arrastando = false;
     void api.dragEnd();
   };
   try {
-    // `startDrag` só volta quando o gesto termina (drop ou cancelamento).
+    // Primeiro tira a janela do topo para que Paint/Explorer possam receber o
+    // drop; só então o OLE inicia. `startDrag` só volta quando o gesto termina.
+    await api.dragStart();
     await startDrag({ item: caminhos, icon: "" }, fim);
   } catch (e) {
     console.warn("arrasto do sistema falhou:", e);
@@ -186,6 +187,43 @@ async function arrastarArquivo(id: string) {
     window.setTimeout(fim, 60_000);
   }
 }
+
+/**
+ * Texto sai por OLE/CF_UNICODETEXT, não pelo DataTransfer do WebView2.
+ * Isso preserva literalmente aspas iniciais/finais e caminhos citados.
+ */
+async function arrastarTexto(carregar: () => Promise<Arrasto | null>) {
+  if (_arrastando) return;
+  _arrastando = true;
+  let iniciou = false;
+  const fim = () => {
+    if (!_arrastando) return;
+    _arrastando = false;
+    if (iniciou) void api.dragEnd();
+  };
+  try {
+    const p = await carregar();
+    // O payload pode terminar de carregar depois de o usuário soltar o mouse.
+    // Nesse caso não iniciar um OLE tardio que pareceria um arrasto fantasma.
+    if (!p || p.text === null || !pointerDown.current) return;
+    await api.dragStart({
+      textLength: p.text.length,
+      firstCodepoint: p.text.codePointAt(0) ?? null,
+      formats: ["CF_UNICODETEXT"],
+    });
+    iniciou = true;
+    if (!pointerDown.current) return;
+    await api.dragText(p.text);
+  } catch (e) {
+    console.warn("arrasto textual OLE falhou:", e);
+  } finally {
+    fim();
+  }
+}
+
+// Compartilhado com arrastarTexto para cancelar a preparação assíncrona se o
+// usuário soltar o botão antes de o payload estar pronto.
+const pointerDown = { current: false };
 
 /** base64 → `blob:` sem decodificar byte a byte no thread do renderer. */
 async function blobUrl(base64: string, mime: string): Promise<string> {
@@ -210,6 +248,7 @@ function thumbSrc(entry: Entry): string | null {
 
 function EntryRow({
   entry,
+  dragIds,
   selected,
   order,
   ocrHit,
@@ -222,6 +261,8 @@ function EntryRow({
   t,
 }: {
   entry: Entry;
+  /** IDs a arrastar: seleção atual se esta linha fizer parte dela. */
+  dragIds: string[];
   selected: boolean;
   /** 1-based quando faz parte de uma seleção múltipla. */
   order?: number;
@@ -258,6 +299,16 @@ function EntryRow({
   const aoEntrar = () => {
     onHover();
     if (espera.current !== null) window.clearTimeout(espera.current);
+    // Imagens vivem no banco cifrado e precisam ser materializadas em disco
+    // antes de o OLE iniciar. O atraso de 250 ms fazia o gesto rápido cair no
+    // caminho assíncrono: quando `startDrag` chegava ao Windows, o botão já
+    // podia ter sido solto e o Paint cancelava o recebimento. Comece esse
+    // preparo assim que a miniatura recebe hover; o arquivo é reutilizado pelo
+    // cache do backend nos próximos arrastos.
+    if (entry.hasImage) {
+      prefetchArrasto(entry.id, buscarPayload);
+      return;
+    }
     espera.current = window.setTimeout(() => {
       espera.current = null;
       // Caminho primeiro: se existir, o arrasto nem precisa dos bytes.
@@ -271,11 +322,13 @@ function EntryRow({
     }
   };
 
-  const buscarPayload = () => {
+  const buscarPayload = (): Promise<Arrasto | null> => {
     const cache = payloadCache();
-    if (cache.has(entry.id) || payloadLoading.has(entry.id)) return;
-    payloadLoading.add(entry.id);
-    void api
+    const pronto = cache.get(entry.id);
+    if (pronto) return Promise.resolve(pronto);
+    const pendente = payloadRequests.get(entry.id);
+    if (pendente) return pendente;
+    const request = api
       .dragPayload(entry.id)
     .then(async (p) => {
         const c = payloadCache();
@@ -286,16 +339,20 @@ function EntryRow({
           c.delete(velho);
         }
       const url = await blobUrl(p.data, p.mime);
-      c.set(entry.id, {
+      const pronto: Arrasto = {
           name: p.name,
           mime: p.mime,
         url,
           text: p.text,
           link: p.link,
-        });
+        };
+      c.set(entry.id, pronto);
+      return pronto;
       })
-      .catch(() => {})
-      .finally(() => payloadLoading.delete(entry.id));
+      .catch(() => null)
+      .finally(() => payloadRequests.delete(entry.id));
+    payloadRequests.set(entry.id, request);
+    return request;
   };
 
   return (
@@ -312,6 +369,7 @@ function EntryRow({
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
+        pointerDown.current = true;
         press.current = { x: e.clientX, y: e.clientY };
       }}
       onPointerMove={(e) => {
@@ -325,19 +383,27 @@ function EntryRow({
         // continua sendo clique.
         if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return;
         press.current = null;
-        if (!porArquivo) return; // texto/link/cor: arrasto do Chromium
+        if (!porArquivo) {
+          // Texto/link/cor: arrasto nativo OLE com CF_UNICODETEXT. O Chromium
+          // não decide formato nem interpreta aspas/caminhos.
+          arrastou.current = true;
+          void arrastarTexto(buscarPayload);
+          return;
+        }
         arrastou.current = true;
-        void arrastarArquivo(entry.id);
+        void arrastarArquivo(entry.id, dragIds);
       }}
       onPointerUp={() => {
+        pointerDown.current = false;
         press.current = null;
       }}
       onPointerCancel={() => {
+        pointerDown.current = false;
         press.current = null;
       }}
       // Linha que é arquivo **não** ganha o `draggable` do Chromium: dois
       // arrastos ao mesmo tempo (o do navegador e o do sistema) travam a janela.
-      draggable={!porArquivo}
+      draggable={false}
       onDragStart={(e) => {
         if (porArquivo) {
           e.preventDefault();
@@ -352,15 +418,7 @@ function EntryRow({
         arrastou.current = true;
         _arrastando = true;
         e.dataTransfer.effectAllowed = "copy";
-        // Receita do Chromium que vira `CF_HDROP` no Explorer/outros apps…
-        e.dataTransfer.setData("DownloadURL", `${p.mime}:${p.name}:${p.url}`);
-        // …e, para texto, também o texto puro: soltar no Notepad/Discord/Word
-        // cola o conteúdo em vez de anexar um arquivo.
-        if (p.text) {
-          e.dataTransfer.setData("text/plain", p.text);
-          if (p.link) e.dataTransfer.setData("text/uri-list", p.text.trim());
-        }
-        void api.dragStart();
+        e.preventDefault(); // todos os arrastos são iniciados pelo Pointer Events
       }}
       onDragEnd={() => {
         _arrastando = false;
@@ -609,6 +667,7 @@ export function EntryList({
             <div className="vslot" style={{ top: r.top, height: r.h }} key={r.entry.id}>
               <EntryRow
                 entry={r.entry}
+                dragIds={selection.includes(r.entry.id) ? selection : [r.entry.id]}
                 selected={r.entry.id === selectedId}
                 order={
                   selection.includes(r.entry.id)

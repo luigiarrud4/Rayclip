@@ -2,10 +2,17 @@
 //! integrações com o Windows (Win+V, iniciar com o Windows).
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Versão atual do arquivo de configuração (ver `Settings::migrate`).
 const SCHEMA: u32 = 2;
+
+// A file written before schema versioning has no `schema` key. Do not let the
+// struct-level serde default fill it with the CURRENT version, or migrations
+// for old preferences would be skipped forever.
+fn legacy_schema() -> u32 {
+    0
+}
 
 /// Atalhos usados dentro da janela (não globais). Formato: "Ctrl+K".
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +125,7 @@ pub struct Settings {
     /// Versão do arquivo de configuração. Serve para **mudar um padrão** em
     /// quem já tem o arquivo salvo: sem isto, `hover_preview: true` gravado
     /// numa versão antiga continuaria valendo para sempre.
+    #[serde(default = "legacy_schema")]
     pub schema: u32,
 }
 
@@ -156,6 +164,56 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn load_file(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.migrate();
+                    cfg.sanitized()
+                }
+                Err(error) => {
+                    crate::log(&format!(
+                        "settings: arquivo invalido em {} ({error}); usando padroes",
+                        path.display()
+                    ));
+                    Settings::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(error) => {
+                crate::log(&format!(
+                    "settings: leitura falhou em {} ({error}); usando padroes",
+                    path.display()
+                ));
+                Settings::default()
+            }
+        }
+    }
+
+    fn write_file_atomic(path: &Path, raw: &str) -> Result<(), String> {
+        use std::io::Write;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("settings.json");
+        let temp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .map_err(|e| e.to_string())?;
+            file.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            std::fs::rename(&temp, path).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+
     /// Corrige atalhos antigos salvos (o Backspace apagava entradas enquanto o
     /// usuário apagava o texto da busca).
     /// Normaliza o que veio do arquivo/da interface: cor só em `#RRGGBB` (ou
@@ -227,37 +285,27 @@ impl Settings {
         let Some(path) = Self::path_sem_app() else {
             return Settings::default();
         };
-        let mut cfg: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        cfg.migrate();
-        cfg
+        Self::load_file(&path)
     }
 
     /// Grava o `settings.json` sem `AppHandle`.
     pub fn save_sem_app(&self) -> Result<(), String> {
         let path = Self::path_sem_app().ok_or("sem diretório de dados")?;
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, raw).map_err(|e| e.to_string())
+        Self::write_file_atomic(&path, &raw)
     }
 
     pub fn load(app: &tauri::AppHandle) -> Self {
         let Some(path) = Self::path(app) else {
             return Settings::default();
         };
-        let mut cfg: Settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        cfg.migrate();
-        cfg
+        Self::load_file(&path)
     }
 
     pub fn save(&self, app: &tauri::AppHandle) -> Result<(), String> {
         let path = Self::path(app).ok_or("sem diretório de dados")?;
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, raw).map_err(|e| e.to_string())
+        Self::write_file_atomic(&path, &raw)
     }
 
     /// Normaliza valores vindos da UI (evita atalho vazio, número absurdo…).
@@ -356,6 +404,26 @@ mod testes {
     }
 
     #[test]
+    fn grava_settings_com_substituicao_atomica() {
+        let dir = std::env::temp_dir().join(format!("rayclip-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "versao anterior").unwrap();
+
+        Settings::write_file_atomic(&path, "{\"maxEntries\":500}").unwrap();
+
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, "{\"maxEntries\":500}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "o temporario precisa ser removido depois da troca"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn migra_atalhos_antigos_de_backspace() {
         let mut cfg = Settings::default();
         cfg.in_app_keys.delete = "Ctrl+Backspace".into();
@@ -371,5 +439,27 @@ mod testes {
         cfg.in_app_keys.delete = "Ctrl+D".into();
         cfg.migrate();
         assert_eq!(cfg.in_app_keys.delete, "Ctrl+D");
+    }
+
+    #[test]
+    fn arquivo_sem_schema_recebe_migracoes_e_saneamento() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip-settings-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r##"{"hoverPreview":true,"bgOpacity":1.0,"maxEntries":999999,"theme":"not-a-theme"}"##,
+        )
+        .unwrap();
+
+        let cfg = Settings::load_file(&path);
+        assert!(!cfg.hover_preview);
+        assert_eq!(cfg.bg_opacity, 0.55);
+        assert_eq!(cfg.max_entries, 20_000);
+        assert_eq!(cfg.theme, Settings::default().theme);
+        assert_eq!(cfg.schema, SCHEMA);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -151,28 +151,53 @@ pub struct Store {
 impl Store {
     pub fn load(dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&dir);
+        // Imagens cifradas precisam ser materializadas em claro para CF_HDROP.
+        // Uma queda abrupta pode deixar esses arquivos em `drag/`; remova os
+        // antigos na próxima abertura, mas preserve arquivos recentes para não
+        // interromper outra instância que ainda esteja concluindo um drop.
+        cleanup_drag_files_older_than(&dir, std::time::Duration::from_secs(24 * 60 * 60));
         // Fail-closed: sem chave segura (CSPRNG + DPAPI) o banco não abre. O app
         // continua em memória e o motivo aparece em Configurações.
         let chave = crate::key::load_or_create(&dir);
         let mut entries_ok: Vec<Entry> = Vec::new();
         let db_path = dir.join(DB_FILE);
         let mut chave_erro: Option<String> = None;
+        let mut schema_error: Option<String> = None;
         let db = match chave {
             Ok(key) => match Db::open(&db_path, &key) {
                 Ok(db) => {
                     if let Err(e) = db.exec(SCHEMA) {
                         crate::log(&format!("db: schema falhou: {e}"));
+                        schema_error = Some(e);
                     }
                     // Banco de versão anterior: a coluna de ordem dos fixados entra
                     // depois. `ALTER TABLE` falha com "duplicate column" quando ela
                     // já existe e isso é esperado (por isso o erro é ignorado).
-                    let _ = db.exec(
+                    if let Err(e) = db.exec(
                         "ALTER TABLE entries ADD COLUMN pin_order INTEGER NOT NULL DEFAULT 0;",
-                    );
+                    ) {
+                        if !e.to_ascii_lowercase().contains("duplicate column") {
+                            crate::log(&format!("db: migracao pin_order falhou: {e}"));
+                            schema_error.get_or_insert(e);
+                        }
+                    }
+                    // CREATE TABLE IF NOT EXISTS não corrige uma tabela `blobs`
+                    // preexistente com colunas erradas. Valide o contrato mínimo
+                    // antes de declarar o histórico pronto para receber gravações.
+                    if let Err(e) = db.query("SELECT id, kind, bytes FROM blobs LIMIT 0", &[]) {
+                        crate::log(&format!("db: schema blobs invalido: {e}"));
+                        schema_error.get_or_insert(e);
+                    }
                     // `secure_delete` zera o conteúdo apagado (sem "lixo" recuperável).
-                    let _ = db.exec("PRAGMA secure_delete = ON;");
-                    let _ = db.exec("PRAGMA journal_mode = DELETE;");
-                    let _ = db.exec("PRAGMA synchronous = NORMAL;");
+                    for pragma in [
+                        "PRAGMA secure_delete = ON;",
+                        "PRAGMA journal_mode = DELETE;",
+                        "PRAGMA synchronous = NORMAL;",
+                    ] {
+                        if let Err(e) = db.exec(pragma) {
+                            crate::log(&format!("db: {pragma} falhou: {e}"));
+                        }
+                    }
                     Some(db)
                 }
                 Err(e) => {
@@ -188,7 +213,7 @@ impl Store {
         };
         // Sem banco ou com leitura falhando, marcamos "degradado": nada de
         // reconciliar (reconciliar apagaria tudo o que não veio na leitura).
-        let degraded = match db.as_ref() {
+        let mut degraded = match db.as_ref() {
             None => true,
             Some(d) => match read_all_checked(d) {
                 Ok(v) => {
@@ -201,14 +226,45 @@ impl Store {
                 }
             },
         };
+        if let Some(error) = schema_error {
+            degraded = true;
+            crate::log(&format!(
+                "db: schema incompleto; modo de recuperacao ativado ({error})"
+            ));
+        }
         let mut entries = entries_ok;
         if entries.is_empty() && !degraded {
             if let Some(db) = db.as_ref() {
                 let had_json = dir.join("store.json").exists();
                 if had_json {
-                    migrate_legacy(db, &dir);
-                    entries = read_all(db);
+                    match migrate_legacy(db, &dir) {
+                        Ok(()) => match read_all_checked(db) {
+                            Ok(migrated) => entries = migrated,
+                            Err(e) => {
+                                degraded = true;
+                                crate::log(&format!(
+                                    "db: leitura apos migracao falhou; historico preservado ({e})"
+                                ));
+                            }
+                        },
+                        Err(e) => {
+                            degraded = true;
+                            crate::log(&format!(
+                                "db: migracao antiga falhou; fonte preservada ({e})"
+                            ));
+                        }
+                    }
                 }
+            }
+        }
+        // A migração confirma o SQLCipher antes de apagar a fonte em claro.
+        // Se o processo cair entre esses dois passos, o DB já estará populado e
+        // o bloco acima não será executado novamente. Esta limpeza idempotente
+        // reconhece esse estado e só remove fontes cuja cópia cifrada foi
+        // comprovadamente persistida.
+        if !degraded {
+            if let Some(db) = db.as_ref() {
+                cleanup_legacy_sources_if_migrated(db, &dir, &entries);
             }
         }
         crate::log(&format!(
@@ -250,7 +306,6 @@ impl Store {
     pub fn set_max_entries(&mut self, n: usize) {
         self.max_entries = n.max(50);
         self.trim();
-        self.save();
     }
 
     /// Remove entradas mais antigas que `days` (0 = não mexe). Preserva fixadas.
@@ -259,69 +314,144 @@ impl Store {
             return 0;
         }
         let cutoff = now_ms() - (days as i64) * 86_400_000;
-        let before = self.entries.len();
         let dropped: Vec<String> = self
             .entries
             .iter()
             .filter(|e| !e.pinned && e.created_at < cutoff)
             .map(|e| e.id.clone())
             .collect();
-        self.entries.retain(|e| e.pinned || e.created_at >= cutoff);
-        for id in &dropped {
-            self.delete_row(id);
+        match self.try_remove_many(&dropped) {
+            Ok(removed) => removed,
+            Err(error) => {
+                crate::log(&format!("db: purge por idade falhou: {error}"));
+                0
+            }
         }
-        before - self.entries.len()
     }
 
     fn trim(&mut self) {
-        while self.entries.len() > self.max_entries.max(50) {
-            match self.entries.iter().rposition(|e| !e.pinned) {
-                Some(idx) => {
-                    let gone = self.entries.remove(idx);
-                    self.delete_row(&gone.id);
-                }
-                None => break,
+        let excess = self.entries.len().saturating_sub(self.max_entries.max(50));
+        if excess == 0 {
+            return;
+        }
+        let remove: Vec<String> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| !entry.pinned)
+            .take(excess)
+            .map(|entry| entry.id.clone())
+            .collect();
+        if let Err(error) = self.try_remove_many(&remove) {
+            crate::log(&format!("db: limite do historico nao aplicado: {error}"));
+        }
+    }
+
+    /// Insere ou atualiza uma entrada duplicada. Retorna o ID efetivamente
+    /// armazenado e se o conteúdo já existia; callers usam o ID para gravar blobs.
+    pub fn add(&mut self, entry: Entry) -> (String, bool) {
+        match self.try_add(entry.clone()) {
+            Ok(result) => result,
+            Err(error) => {
+                crate::log(&format!("db: add {} falhou: {error}", entry.id));
+                self.add_memory_only(entry)
             }
         }
     }
 
-    pub fn add(&mut self, entry: Entry) {
+    /// Igual a `add`, mas só publica a mudança em memória depois de confirmar
+    /// o UPSERT. Importação e captura usam esta variante para não anunciarem
+    /// conteúdo que o banco recusou gravar.
+    pub fn try_add(&mut self, entry: Entry) -> Result<(String, bool), String> {
         let mut entry = entry;
-        // Drop exact duplicates already present anywhere in history.
-        if let Some(pos) = self.entries.iter().position(|e| e.hash == entry.hash) {
-            let old = self.entries.remove(pos);
-            // Mesmo conteúdo recopiado: **mantém o id** (bump para o topo sem
-            // recriar a linha). Assim o pin, o OCR, os metadados do link e as
-            // mídias continuam válidos e as URLs /img/<id> não mudam.
-            entry.id = old.id;
-            entry.pinned = old.pinned;
-            // Recopiado continua na mesma posição dentro dos fixados.
-            entry.pin_order = old.pin_order;
-            // Recopiado: mantém o que já foi indexado (OCR, metadados do link).
-            if entry.link.is_none() {
-                entry.link = old.link;
+        // Hash vazio é legado/ausência de fingerprint, nunca uma identidade:
+        // comparar hashes vazios faria conteúdos distintos colapsarem.
+        if !entry.hash.is_empty() {
+            // Drop exact duplicates already present anywhere in history.
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| !e.hash.is_empty() && e.hash == entry.hash)
+            {
+                let old = self.entries[pos].clone();
+                // Mesmo conteúdo recopiado: **mantém o id** (bump para o topo sem
+                // recriar a linha). Assim o pin, o OCR, os metadados do link e as
+                // mídias continuam válidos e as URLs /img/<id> não mudam.
+                entry.id = old.id;
+                entry.pinned = old.pinned;
+                // Recopiado continua na mesma posição dentro dos fixados.
+                entry.pin_order = old.pin_order;
+                // Recopiado: mantém o que já foi indexado (OCR, metadados do link).
+                if entry.link.is_none() {
+                    entry.link = old.link;
+                }
+                if entry.ocr_text.is_none() {
+                    entry.ocr_text = old.ocr_text;
+                }
+                if entry.html.is_none() {
+                    entry.html = old.html;
+                }
+                if entry.rtf.is_none() {
+                    entry.rtf = old.rtf;
+                }
+                // Os blobs já estão gravados sob este id — não há nada a copiar.
+                entry.has_image = entry.has_image || old.has_image;
+                entry.has_thumb = entry.has_thumb || old.has_thumb;
+                if let Some(db) = self.db.as_ref() {
+                    Self::upsert_checked(db, &entry)?;
+                }
+                self.entries.remove(pos);
+                self.entries.insert(0, entry.clone());
+                // Não apaga a linha antiga: é a mesma (mesmo id), já regravada acima.
+                let id = entry.id.clone();
+                self.trim();
+                return Ok((id, true));
             }
-            if entry.ocr_text.is_none() {
-                entry.ocr_text = old.ocr_text;
-            }
-            if entry.html.is_none() {
-                entry.html = old.html;
-            }
-            if entry.rtf.is_none() {
-                entry.rtf = old.rtf;
-            }
-            // Os blobs já estão gravados sob este id — não há nada a copiar.
-            entry.has_image = entry.has_image || old.has_image;
-            entry.has_thumb = entry.has_thumb || old.has_thumb;
-            self.entries.insert(0, entry.clone());
-            self.upsert(&entry);
-            // Não apaga a linha antiga: é a mesma (mesmo id), já regravada acima.
-        } else {
-            self.entries.insert(0, entry.clone());
-            self.upsert(&entry);
         }
+        if let Some(db) = self.db.as_ref() {
+            Self::upsert_checked(db, &entry)?;
+        }
+        self.entries.insert(0, entry.clone());
         // Trim unpinned overflow.
         self.trim();
+        Ok((entry.id, false))
+    }
+
+    fn add_memory_only(&mut self, mut entry: Entry) -> (String, bool) {
+        if !entry.hash.is_empty() {
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| !e.hash.is_empty() && e.hash == entry.hash)
+            {
+                let old = self.entries.remove(pos);
+                entry.id = old.id;
+                entry.pinned = old.pinned;
+                entry.pin_order = old.pin_order;
+                if entry.link.is_none() {
+                    entry.link = old.link;
+                }
+                if entry.ocr_text.is_none() {
+                    entry.ocr_text = old.ocr_text;
+                }
+                if entry.html.is_none() {
+                    entry.html = old.html;
+                }
+                if entry.rtf.is_none() {
+                    entry.rtf = old.rtf;
+                }
+                entry.has_image |= old.has_image;
+                entry.has_thumb |= old.has_thumb;
+                self.entries.insert(0, entry.clone());
+                let id = entry.id.clone();
+                self.trim();
+                return (id, true);
+            }
+        }
+        let id = entry.id.clone();
+        self.entries.insert(0, entry);
+        self.trim();
+        (id, false)
     }
 
     /// Fixa/desfixa uma entrada. Quem é fixado agora vai para o **topo** do
@@ -484,41 +614,98 @@ impl Store {
 
     /// Grava a imagem (PNG) e a miniatura opcional de uma entrada.
     pub fn put_image(&mut self, id: &str, png: &[u8], thumb: Option<&[u8]>) {
-        let Some(db) = self.db.as_ref() else { return };
-        let _ = db.run(
-            "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'image',?2)
-             ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
-            &[id.into(), png.into()],
-        );
-        if let Some(t) = thumb {
-            let _ = db.run(
-                "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'thumb',?2)
-                 ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
-                &[id.into(), t.into()],
-            );
-        }
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-            e.has_image = true;
-            if thumb.is_some() {
-                e.has_thumb = true;
-            }
-            let e = e.clone();
-            self.upsert(&e);
+        if let Err(error) = self.try_put_image(id, png, thumb) {
+            crate::log(&format!("db: imagem {id} nao foi persistida: {error}"));
         }
     }
 
-    pub fn put_thumb(&mut self, id: &str, thumb: &[u8]) {
-        let Some(db) = self.db.as_ref() else { return };
-        let _ = db.run(
-            "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'thumb',?2)
-             ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
-            &[id.into(), thumb.into()],
-        );
-        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-            e.has_thumb = true;
-            let e = e.clone();
-            self.upsert(&e);
+    pub fn try_put_image(
+        &mut self,
+        id: &str,
+        png: &[u8],
+        thumb: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| "encrypted database unavailable".to_string())?;
+        let mut entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| "entry not found".to_string())?;
+        entry.has_image = true;
+        if thumb.is_some() {
+            entry.has_thumb = true;
         }
+        db.exec("SAVEPOINT rayclip_put_image;")?;
+        let result = (|| {
+            db.run(
+                "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'image',?2)
+             ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
+                &[id.into(), png.into()],
+            )?;
+            if let Some(t) = thumb {
+                db.run(
+                    "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'thumb',?2)
+                 ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
+                    &[id.into(), t.into()],
+                )?;
+            }
+            Self::upsert_checked(db, &entry)?;
+            db.exec("RELEASE SAVEPOINT rayclip_put_image;")?;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            let _ = db.exec("ROLLBACK TO SAVEPOINT rayclip_put_image;");
+            let _ = db.exec("RELEASE SAVEPOINT rayclip_put_image;");
+            return Err(error);
+        }
+        if let Some(current) = self.entries.iter_mut().find(|e| e.id == id) {
+            *current = entry;
+        }
+        Ok(())
+    }
+
+    pub fn put_thumb(&mut self, id: &str, thumb: &[u8]) {
+        if let Err(error) = self.try_put_thumb(id, thumb) {
+            crate::log(&format!("db: miniatura {id} nao foi persistida: {error}"));
+        }
+    }
+
+    pub fn try_put_thumb(&mut self, id: &str, thumb: &[u8]) -> Result<(), String> {
+        let db = self
+            .db
+            .as_ref()
+            .ok_or_else(|| "encrypted database unavailable".to_string())?;
+        let mut entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| "entry not found".to_string())?;
+        entry.has_thumb = true;
+        db.exec("SAVEPOINT rayclip_put_thumb;")?;
+        let result = (|| {
+            db.run(
+                "INSERT INTO blobs (id, kind, bytes) VALUES (?1,'thumb',?2)
+             ON CONFLICT(id,kind) DO UPDATE SET bytes=excluded.bytes",
+                &[id.into(), thumb.into()],
+            )?;
+            Self::upsert_checked(db, &entry)?;
+            db.exec("RELEASE SAVEPOINT rayclip_put_thumb;")?;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            let _ = db.exec("ROLLBACK TO SAVEPOINT rayclip_put_thumb;");
+            let _ = db.exec("RELEASE SAVEPOINT rayclip_put_thumb;");
+            return Err(error);
+        }
+        if let Some(current) = self.entries.iter_mut().find(|e| e.id == id) {
+            *current = entry;
+        }
+        Ok(())
     }
 
     pub fn image_bytes(&self, id: &str) -> Option<Vec<u8>> {
@@ -542,9 +729,19 @@ impl Store {
 
     /// Atualiza uma entrada já existente (OCR, link, fixar, etc.).
     pub fn touch(&self, entry: &Entry) {
-        self.upsert(entry);
+        if let Err(error) = self.try_touch(entry) {
+            crate::log(&format!("db: touch {} falhou: {error}", entry.id));
+        }
     }
 
+    pub fn try_touch(&self, entry: &Entry) -> Result<(), String> {
+        if let Some(db) = self.db.as_ref() {
+            Self::upsert_checked(db, entry)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn upsert(&self, e: &Entry) {
         let Some(db) = self.db.as_ref() else { return };
         if let Err(err) = Self::upsert_checked(db, e) {
@@ -581,61 +778,119 @@ impl Store {
         db.run(UPSERT, &params).map(|_| ())
     }
 
-    fn delete_row(&self, id: &str) {
-        let Some(db) = self.db.as_ref() else { return };
-        let _ = db.run("DELETE FROM entries WHERE id = ?1", &[id.into()]);
-        let _ = db.run("DELETE FROM blobs WHERE id = ?1", &[id.into()]);
-    }
-
     /// Remove uma entrada (e seus blobs).
     pub fn remove(&mut self, id: &str) {
-        self.entries.retain(|e| e.id != id);
-        self.delete_row(id);
+        if let Err(error) = self.try_remove_many(&[id.to_string()]) {
+            crate::log(&format!("db: remove {id} falhou: {error}"));
+        }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        if let Some(db) = self.db.as_ref() {
-            let _ = db.run("DELETE FROM entries", &[]);
-            let _ = db.run("DELETE FROM blobs", &[]);
-            let _ = db.exec("VACUUM;");
+        if let Err(error) = self.clear_keep_pinned(false) {
+            crate::log(&format!("db: clear falhou: {error}"));
         }
     }
 
-    /// Reconcilia o banco com o que está em memória (após mudanças em massa).
-    pub fn save(&self) {
-        let Some(db) = self.db.as_ref() else { return };
-        if self.degraded {
-            // Histórico em memória pode estar incompleto: apagar o que "sobrou"
-            // destruiria dados. Só grava as linhas conhecidas, sem remover nada.
-            let _ = db.exec("BEGIN IMMEDIATE;");
-            for e in &self.entries {
-                self.upsert(e);
+    /// Remove várias entradas de forma atômica. A lista em memória só muda
+    /// depois que as linhas e blobs forem removidos do banco.
+    pub fn try_remove_many(&mut self, ids: &[String]) -> Result<usize, String> {
+        let unique: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        if let Some(db) = self.db.as_ref() {
+            db.exec("SAVEPOINT rayclip_remove_many;")?;
+            let result = (|| {
+                for id in &unique {
+                    db.run("DELETE FROM entries WHERE id = ?1", &[(*id).into()])?;
+                    db.run("DELETE FROM blobs WHERE id = ?1", &[(*id).into()])?;
+                }
+                db.exec("RELEASE SAVEPOINT rayclip_remove_many;")?;
+                Ok::<(), String>(())
+            })();
+            if let Err(error) = result {
+                let _ = db.exec("ROLLBACK TO SAVEPOINT rayclip_remove_many;");
+                let _ = db.exec("RELEASE SAVEPOINT rayclip_remove_many;");
+                return Err(error);
             }
-            let _ = db.exec("COMMIT;");
-            crate::log("db: degradado - save() sem remocao");
-            return;
         }
-        let ids: Vec<String> = self.entries.iter().map(|e| e.id.clone()).collect();
-        let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-        let existing: Vec<String> = db
-            .query("SELECT id FROM entries", &[])
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|r| r[0].text())
-            .filter(|id| !keep.contains(id.as_str()))
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| !unique.contains(entry.id.as_str()));
+        Ok(before - self.entries.len())
+    }
+
+    /// Limpa o histórico preservando os fixados quando solicitado. Em modo
+    /// degradado, não apaga linhas desconhecidas do banco que não conseguimos ler.
+    pub fn clear_keep_pinned(&mut self, keep_pinned: bool) -> Result<usize, String> {
+        if self.db.is_some() && self.degraded {
+            return Err("history database is in recovery mode; clearing is unavailable".into());
+        }
+        let removed_ids: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| !(keep_pinned && entry.pinned))
+            .map(|entry| entry.id.clone())
             .collect();
-        let _ = db.exec("BEGIN IMMEDIATE;");
-        for id in &existing {
-            self.delete_row(id);
+        if let Some(db) = self.db.as_ref() {
+            if !self.degraded {
+                db.exec("SAVEPOINT rayclip_clear;")?;
+                let result = (|| {
+                    for id in &removed_ids {
+                        db.run("DELETE FROM entries WHERE id = ?1", &[id.as_str().into()])?;
+                        db.run("DELETE FROM blobs WHERE id = ?1", &[id.as_str().into()])?;
+                    }
+                    db.exec("RELEASE SAVEPOINT rayclip_clear;")?;
+                    Ok::<(), String>(())
+                })();
+                if let Err(error) = result {
+                    let _ = db.exec("ROLLBACK TO SAVEPOINT rayclip_clear;");
+                    let _ = db.exec("RELEASE SAVEPOINT rayclip_clear;");
+                    return Err(error);
+                }
+            }
         }
-        for e in &self.entries {
-            self.upsert(e);
-        }
-        let _ = db.exec("COMMIT;");
+        let before = self.entries.len();
+        self.entries.retain(|entry| keep_pinned && entry.pinned);
+        Ok(before - self.entries.len())
     }
 }
 
+fn cleanup_drag_files_older_than(dir: &Path, max_age: std::time::Duration) {
+    let drag = dir.join("drag");
+    let Ok(read) = std::fs::read_dir(&drag) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for item in read.flatten() {
+        let path = item.path();
+        let Ok(meta) = item.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= max_age);
+        if stale {
+            if let Err(error) = std::fs::remove_file(&path) {
+                crate::log(&format!(
+                    "db: arquivo temporario de arrasto nao removido ({}): {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if std::fs::read_dir(&drag)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_dir(&drag);
+    }
+}
+
+#[cfg(test)]
 fn read_all(db: &Db) -> Vec<Entry> {
     read_all_checked(db).unwrap_or_default()
 }
@@ -648,35 +903,55 @@ fn read_all_checked(db: &Db) -> Result<Vec<Entry>, String> {
          FROM entries ORDER BY created_at DESC",
         &[],
     )?;
-    Ok(rows
-        .into_iter()
-        .map(|r| Entry {
-            id: r[0].text().unwrap_or_default(),
-            kind: r[1].text().unwrap_or_else(|| "text".into()),
-            title: r[2].text().unwrap_or_default(),
-            text: r[3].text(),
-            paths: r[4]
+    rows.into_iter()
+        .map(|r| {
+            let id = r[0]
                 .text()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default(),
-            has_image: r[5].int() != 0,
-            image_width: r[6].text().and_then(|v| v.parse().ok()),
-            image_height: r[7].text().and_then(|v| v.parse().ok()),
-            source: r[8].text(),
-            source_icon: r[9].text(),
-            ocr_text: r[10].text(),
-            has_thumb: r[11].int() != 0,
-            gif: r[12].int() != 0,
-            link: r[13].text().and_then(|s| serde_json::from_str(&s).ok()),
-            html: r[14].text(),
-            rtf: r[15].text(),
-            size_bytes: r[16].int().max(0) as u64,
-            created_at: r[17].int(),
-            pinned: r[18].int() != 0,
-            pin_order: r[19].int(),
-            hash: r[20].text().unwrap_or_default(),
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "history row has an empty or invalid id".to_string())?;
+            let kind = r[1]
+                .text()
+                .ok_or_else(|| format!("history entry {id} has an invalid kind"))?;
+            let title = r[2]
+                .text()
+                .ok_or_else(|| format!("history entry {id} has an invalid title"))?;
+            let paths_raw = r[4]
+                .text()
+                .ok_or_else(|| format!("history entry {id} has invalid paths data"))?;
+            let paths = serde_json::from_str::<Vec<String>>(&paths_raw)
+                .map_err(|e| format!("history entry {id} has corrupt paths data: {e}"))?;
+            let link =
+                match r[13].text() {
+                    Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| {
+                        format!("history entry {id} has corrupt link metadata: {e}")
+                    })?),
+                    None => None,
+                };
+            Ok(Entry {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                title: title.to_string(),
+                text: r[3].text(),
+                paths,
+                has_image: r[5].int() != 0,
+                image_width: r[6].text().and_then(|v| v.parse().ok()),
+                image_height: r[7].text().and_then(|v| v.parse().ok()),
+                source: r[8].text(),
+                source_icon: r[9].text(),
+                ocr_text: r[10].text(),
+                has_thumb: r[11].int() != 0,
+                gif: r[12].int() != 0,
+                link,
+                html: r[14].text(),
+                rtf: r[15].text(),
+                size_bytes: r[16].int().max(0) as u64,
+                created_at: r[17].int(),
+                pinned: r[18].int() != 0,
+                pin_order: r[19].int(),
+                hash: r[20].text().unwrap_or_default(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -722,29 +997,42 @@ struct LegacyEntry {
     hash: String,
 }
 
-fn migrate_legacy(db: &Db, dir: &Path) {
+fn migrate_legacy(db: &Db, dir: &Path) -> Result<(), String> {
     let json_path = dir.join("store.json");
     let Ok(raw) = std::fs::read_to_string(&json_path) else {
-        return;
+        return Ok(());
     };
     let Ok(old): Result<Vec<LegacyEntry>, _> = serde_json::from_str(&raw) else {
-        crate::log("db: store.json antigo ilegivel, nao migrado");
-        return;
+        return Err("store.json antigo ilegivel".into());
     };
     let total = old.len();
     let mut with_image = 0usize;
-    let _ = db.exec("BEGIN IMMEDIATE;");
+    let mut arquivos_antigos = Vec::new();
+    db.exec("BEGIN IMMEDIATE;")?;
     for o in old {
-        let image = o
-            .image_path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| !b.is_empty());
-        let thumb = o
-            .thumb
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| !b.is_empty());
+        // Uma falha de leitura nunca pode ser convertida em "imagem ausente":
+        // a rotina apaga o JSON legado depois do commit e isso perderia o único
+        // caminho para recuperar o conteúdo. Aborte e preserve a fonte inteira.
+        let image = match read_legacy_blob(
+            o.image_path.as_deref(),
+            "imagem",
+            &o.id,
+            &dir.join("images"),
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = db.exec("ROLLBACK;");
+                return Err(error);
+            }
+        };
+        let thumb =
+            match read_legacy_blob(o.thumb.as_deref(), "miniatura", &o.id, &dir.join("images")) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let _ = db.exec("ROLLBACK;");
+                    return Err(error);
+                }
+            };
         // Ícone de app e favicon/capa de link não são conteúdo: vão para media/.
         let source_icon = o.source_icon.as_ref().and_then(|p| move_media(dir, p));
         let link = o.link.map(|mut l| {
@@ -799,51 +1087,171 @@ fn migrate_legacy(db: &Db, dir: &Path) {
             Val::from(entry.size_bytes as i64),
             Val::from(entry.created_at),
             Val::from(entry.pinned),
+            Val::from(entry.pin_order),
             Val::from(entry.hash.as_str()),
         ];
-        if db.run(UPSERT, &params).is_err() {
-            continue;
+        if let Err(error) = db.run(UPSERT, &params) {
+            let _ = db.exec("ROLLBACK;");
+            return Err(format!("entrada {}: {error}", entry.id));
         }
         if let Some(bytes) = image.as_ref() {
-            with_image += 1;
-            let _ = db.run(
+            if let Err(error) = db.run(
                 "INSERT OR REPLACE INTO blobs (id, kind, bytes) VALUES (?1,'image',?2)",
                 &[entry.id.as_str().into(), bytes.into()],
-            );
+            ) {
+                let _ = db.exec("ROLLBACK;");
+                return Err(format!("imagem {}: {error}", entry.id));
+            }
+            with_image += 1;
             if let Some(p) = &o.image_path {
-                let _ = std::fs::remove_file(p);
+                arquivos_antigos.push(p.clone());
             }
         }
         if let Some(bytes) = thumb.as_ref() {
-            let _ = db.run(
+            if let Err(error) = db.run(
                 "INSERT OR REPLACE INTO blobs (id, kind, bytes) VALUES (?1,'thumb',?2)",
                 &[entry.id.as_str().into(), bytes.into()],
-            );
+            ) {
+                let _ = db.exec("ROLLBACK;");
+                return Err(format!("miniatura {}: {error}", entry.id));
+            }
             if let Some(p) = &o.thumb {
-                let _ = std::fs::remove_file(p);
+                arquivos_antigos.push(p.clone());
             }
         }
     }
-    let _ = db.exec("COMMIT;");
+    if let Err(error) = db.exec("COMMIT;") {
+        let _ = db.exec("ROLLBACK;");
+        return Err(format!("commit: {error}"));
+    }
     // Nada de conteúdo em claro sobrando: o JSON (com todo o texto antigo) e
-    // os PNGs soltos são apagados — já estão (cifrados) no banco.
-    let _ = std::fs::remove_file(&json_path);
-    let images = dir.join("images");
-    if let Ok(read) = std::fs::read_dir(&images) {
-        let mut left = 0;
-        for e in read.flatten() {
-            if std::fs::remove_file(e.path()).is_ok() {
-                left += 1;
-            }
-        }
-        let _ = std::fs::remove_dir(&images);
-        if left > 0 {
-            crate::log(&format!("db: {left} arquivos antigos removidos de images/"));
-        }
+    // os PNGs soltos só são apagados depois de confirmar o commit cifrado.
+    for path in arquivos_antigos {
+        let _ = std::fs::remove_file(path);
     }
+    let _ = std::fs::remove_file(&json_path);
     crate::log(&format!(
         "db: migradas {total} entradas do formato antigo ({with_image} imagens)"
     ));
+    Ok(())
+}
+
+fn read_legacy_blob(
+    path: Option<&str>,
+    kind: &str,
+    id: &str,
+    allowed_dir: &Path,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(path) = path else { return Ok(None) };
+    let canonical_root = std::fs::canonicalize(allowed_dir)
+        .map_err(|e| format!("pasta de mídia legada indisponível: {e}"))?;
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|e| format!("{kind} legada da entrada {id} ({path}): {e}"))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(format!(
+            "{kind} legada da entrada {id} está fora da pasta de mídia: {path}"
+        ));
+    }
+    let bytes = std::fs::read(&canonical_path)
+        .map_err(|e| format!("{kind} legada da entrada {id} ({path}): {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{kind} legada vazia para a entrada {id}: {path}"));
+    }
+    Ok(Some(bytes))
+}
+
+fn cleanup_legacy_sources_if_migrated(db: &Db, dir: &Path, entries: &[Entry]) {
+    let json_path = dir.join("store.json");
+    let raw = match std::fs::read_to_string(&json_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            crate::log(&format!(
+                "db: nao leu store.json para limpeza segura: {error}"
+            ));
+            return;
+        }
+    };
+    let old: Vec<LegacyEntry> = match serde_json::from_str(&raw) {
+        Ok(old) => old,
+        Err(error) => {
+            crate::log(&format!(
+                "db: store.json legado preservado (JSON invalido): {error}"
+            ));
+            return;
+        }
+    };
+    let mut sources = Vec::new();
+    for legacy in &old {
+        let Some(current) = entries.iter().find(|entry| entry.id == legacy.id) else {
+            return;
+        };
+        for (path, kind, flag) in [
+            (legacy.image_path.as_deref(), "image", current.has_image),
+            (legacy.thumb.as_deref(), "thumb", current.has_thumb),
+        ] {
+            let Some(path) = path else { continue };
+            if !Path::new(path).exists() {
+                continue;
+            }
+            let canonical_root = match std::fs::canonicalize(dir.join("images")) {
+                Ok(root) => root,
+                Err(error) => {
+                    crate::log(&format!("db: pasta images legada indisponivel: {error}"));
+                    return;
+                }
+            };
+            let canonical_path = match std::fs::canonicalize(path) {
+                Ok(path) if path.starts_with(&canonical_root) => path,
+                Ok(_) => {
+                    crate::log(&format!("db: fonte fora de images preservada: {path}"));
+                    continue;
+                }
+                Err(error) => {
+                    crate::log(&format!("db: fonte legada preservada ({path}): {error}"));
+                    return;
+                }
+            };
+            if !flag {
+                crate::log(&format!(
+                    "db: fonte legada {} preservada; blob {kind} nao foi confirmado",
+                    path
+                ));
+                return;
+            }
+            let blob = db.query_opt(
+                "SELECT 1 FROM blobs WHERE id = ?1 AND kind = ?2",
+                &[legacy.id.as_str().into(), kind.into()],
+            );
+            match blob {
+                Ok(Some(_)) => sources.push(canonical_path.to_string_lossy().to_string()),
+                Ok(None) => {
+                    crate::log(&format!(
+                        "db: fonte legada {} preservada; blob {kind} ausente",
+                        path
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    crate::log(&format!("db: verificacao do blob legado falhou: {error}"));
+                    return;
+                }
+            }
+        }
+    }
+    for path in sources {
+        if let Err(error) = std::fs::remove_file(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                crate::log(&format!("db: fonte legada nao removida ({path}): {error}"));
+                return;
+            }
+        }
+    }
+    if let Err(error) = std::fs::remove_file(&json_path) {
+        crate::log(&format!("db: store.json antigo nao removido: {error}"));
+    } else {
+        crate::log("db: fontes legadas em claro removidas apos verificacao do SQLCipher");
+    }
 }
 
 /// Move um arquivo de mídia derivada para `media/` e devolve o novo caminho.
@@ -852,11 +1260,24 @@ fn move_media(dir: &Path, path: &str) -> Option<String> {
     if !src.is_file() {
         return Some(path.to_string());
     }
+    let root = std::fs::canonicalize(dir).ok()?;
+    let canonical_src = std::fs::canonicalize(src).ok()?;
+    if !canonical_src.starts_with(&root) {
+        crate::log(&format!(
+            "db: mídia legada fora da pasta do Rayclip recusada: {path}"
+        ));
+        return None;
+    }
     let media = dir.join("media");
-    let _ = std::fs::create_dir_all(&media);
+    std::fs::create_dir_all(&media).ok()?;
     let name = src.file_name()?.to_string_lossy().to_string();
-    let dst = media.join(name);
-    if std::fs::rename(src, &dst).is_ok() || dst.is_file() {
+    // Fontes diferentes podem ter o mesmo basename; nomes únicos impedem que
+    // uma capa/ícone seja silenciosamente substituído por outro arquivo.
+    let dst = media.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
+    // Copia durante a migração. O original só pode ser removido depois que a
+    // transação do banco confirmar; um rename antecipado deixaria o JSON legado
+    // apontando para um arquivo que já não existe se o commit falhasse.
+    if std::fs::copy(&canonical_src, &dst).is_ok() {
         Some(dst.to_string_lossy().to_string())
     } else {
         Some(path.to_string())
@@ -925,6 +1346,50 @@ mod tests {
         s.toggle_pin("c").unwrap();
         assert_eq!(s.pinned_ids(), vec!["a".to_string()]);
         assert_eq!(s.entries.iter().find(|e| e.id == "c").unwrap().pin_order, 0);
+    }
+
+    #[test]
+    fn duplicata_reutiliza_id_preserva_pin_e_metadados_e_sobe_ao_topo() {
+        let mut old = entry("original", 10);
+        old.hash = "mesmo-conteudo".into();
+        old.pinned = true;
+        old.pin_order = 3;
+        old.ocr_text = Some("texto reconhecido".into());
+        old.html = Some("<b>rico</b>".into());
+        let mut store = Store {
+            entries: vec![entry("outro", 20), old],
+            ..Store::default()
+        };
+
+        let mut copied = entry("novo-id", 30);
+        copied.hash = "mesmo-conteudo".into();
+        let (id, duplicate) = store.add(copied);
+
+        assert!(duplicate);
+        assert_eq!(id, "original");
+        assert_eq!(store.entries.len(), 2);
+        assert_eq!(store.entries[0].id, "original");
+        assert_eq!(store.entries[0].created_at, 30);
+        assert!(store.entries[0].pinned);
+        assert_eq!(store.entries[0].pin_order, 3);
+        assert_eq!(
+            store.entries[0].ocr_text.as_deref(),
+            Some("texto reconhecido")
+        );
+        assert_eq!(store.entries[0].html.as_deref(), Some("<b>rico</b>"));
+    }
+
+    #[test]
+    fn hash_vazio_nao_colapsa_entradas_sem_fingerprint() {
+        let mut store = Store::default();
+        let mut first = entry("primeiro", 1);
+        first.hash.clear();
+        let mut second = entry("segundo", 2);
+        second.hash.clear();
+
+        assert_eq!(store.add(first), ("primeiro".into(), false));
+        assert_eq!(store.add(second), ("segundo".into(), false));
+        assert_eq!(store.entries.len(), 2);
     }
 
     #[test]
@@ -1032,6 +1497,241 @@ mod tests {
         );
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blob_falho_nao_marca_imagem_como_persistida() {
+        let dir = std::env::temp_dir().join(format!("rayclip_blob_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("blob.db"), &[6u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        let mut store = Store {
+            db: Some(db),
+            dir: dir.clone(),
+            encrypted: true,
+            ..Store::default()
+        };
+        let mut image = entry("image-1", 1);
+        image.kind = "image".into();
+        store.try_add(image).unwrap();
+        store
+            .db
+            .as_ref()
+            .unwrap()
+            .exec(
+                "CREATE TRIGGER reject_blob BEFORE INSERT ON blobs \
+                 BEGIN SELECT RAISE(ABORT, 'forced blob failure'); END;",
+            )
+            .unwrap();
+
+        assert!(store.try_put_image("image-1", b"png", None).is_err());
+        assert!(!store.get("image-1").unwrap().has_image);
+        assert!(store.image_bytes("image-1").is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delecao_em_lote_nao_remove_da_memoria_se_o_banco_recusar() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip_delete_atomic_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("delete.db"), &[5u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        let mut store = Store {
+            entries: vec![entry("keep", 2), entry("remove", 1)],
+            db: Some(db),
+            dir: dir.clone(),
+            encrypted: true,
+            ..Store::default()
+        };
+        for item in &store.entries {
+            store.upsert(item);
+        }
+        store
+            .db
+            .as_ref()
+            .unwrap()
+            .exec(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON entries \
+                 BEGIN SELECT RAISE(ABORT, 'forced delete failure'); END;",
+            )
+            .unwrap();
+
+        assert!(store.try_remove_many(&["remove".into()]).is_err());
+        assert!(store.get("remove").is_some());
+        assert!(read_all(store.db.as_ref().unwrap())
+            .iter()
+            .any(|item| item.id == "remove"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migracao_legada_grava_pin_order_e_so_apaga_a_fonte_apos_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip_legacy_migration_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("store.json");
+        std::fs::write(
+            &json,
+            r#"[{"id":"legacy-1","kind":"text","title":"hello","text":"hello","createdAt":123,"hash":"legacy-hash"}]"#,
+        )
+        .unwrap();
+        let db = Db::open(&dir.join("history.db"), &[9u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+
+        migrate_legacy(&db, &dir).unwrap();
+
+        let entries = read_all_checked(&db).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "legacy-1");
+        assert_eq!(entries[0].pin_order, 0);
+        assert_eq!(entries[0].hash, "legacy-hash");
+        assert!(!json.exists(), "a fonte só sai depois do commit confirmado");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migracao_legada_preserva_json_quando_uma_linha_falha() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip_legacy_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("store.json");
+        std::fs::write(
+            &json,
+            r#"[{"id":"legacy-2","kind":"text","title":"keep","text":"keep","createdAt":123,"hash":"legacy-hash-2"}]"#,
+        )
+        .unwrap();
+        let db = Db::open(&dir.join("history.db"), &[8u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        db.exec(
+            "CREATE TRIGGER reject_legacy BEFORE INSERT ON entries \
+             BEGIN SELECT RAISE(ABORT, 'forced migration failure'); END;",
+        )
+        .unwrap();
+
+        assert!(migrate_legacy(&db, &dir).is_err());
+        assert!(json.exists(), "a fonte precisa sobreviver a qualquer falha");
+        assert!(read_all_checked(&db).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migracao_legada_preserva_json_quando_imagem_referenciada_falha() {
+        let dir = std::env::temp_dir().join(format!(
+            "rayclip_legacy_missing_image_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let json = dir.join("store.json");
+        let missing = dir.join("images").join("missing.png");
+        std::fs::create_dir_all(missing.parent().unwrap()).unwrap();
+        let missing_json = serde_json::to_string(&missing.to_string_lossy().to_string()).unwrap();
+        std::fs::write(
+            &json,
+            format!(
+                r#"[{{"id":"legacy-image","kind":"image","title":"image","createdAt":123,"imagePath":{missing_json}}}]"#
+            ),
+        )
+        .unwrap();
+        let db = Db::open(&dir.join("history.db"), &[4u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+
+        assert!(migrate_legacy(&db, &dir).is_err());
+        assert!(json.exists(), "JSON legado é a fonte de recuperação");
+        assert!(read_all_checked(&db).unwrap().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leitura_detecta_paths_corrompidos_em_vez_de_mascarar_perda() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip_corrupt_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("history.db"), &[3u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        db.exec(
+            "INSERT INTO entries (id, kind, title, paths, created_at) \
+             VALUES ('corrupt', 'file', 'broken', '{', 1);",
+        )
+        .unwrap();
+
+        assert!(read_all_checked(&db)
+            .unwrap_err()
+            .contains("corrupt paths data"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limpeza_pos_migracao_remove_fonte_clara_apos_confirmar_blob() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip_legacy_cleanup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join("images").join("legacy.png");
+        std::fs::create_dir_all(image_path.parent().unwrap()).unwrap();
+        std::fs::write(&image_path, b"legacy image bytes").unwrap();
+        let json = dir.join("store.json");
+        let image_json = serde_json::to_string(&image_path.to_string_lossy().to_string()).unwrap();
+        std::fs::write(
+            &json,
+            format!(
+                r#"[{{"id":"legacy-clean","kind":"image","title":"image","createdAt":123,"imagePath":{image_json}}}]"#
+            ),
+        )
+        .unwrap();
+        let db = Db::open(&dir.join("history.db"), &[2u8; 32]).unwrap();
+        db.exec(SCHEMA).unwrap();
+        let mut image = entry("legacy-clean", 123);
+        image.kind = "image".into();
+        image.has_image = true;
+        let mut store = Store {
+            db: Some(db),
+            dir: dir.clone(),
+            encrypted: true,
+            ..Store::default()
+        };
+        store.try_add(image).unwrap();
+        store
+            .try_put_image("legacy-clean", b"encrypted image bytes", None)
+            .unwrap();
+        let db = store.db.as_ref().unwrap().clone();
+        let entries = store.entries.clone();
+
+        cleanup_legacy_sources_if_migrated(&db, &dir, &entries);
+
+        assert!(!image_path.exists());
+        assert!(!json.exists());
+        drop(store);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limpeza_de_arrasto_remove_arquivos_temporarios_antigos() {
+        let dir = std::env::temp_dir().join(format!("rayclip_drag_cleanup_{}", std::process::id()));
+        let drag = dir.join("drag");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&drag).unwrap();
+        let file = drag.join("Rayclip image abc123.png");
+        std::fs::write(&file, b"plaintext image").unwrap();
+
+        cleanup_drag_files_older_than(&dir, std::time::Duration::ZERO);
+
+        assert!(!file.exists());
+        assert!(!drag.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

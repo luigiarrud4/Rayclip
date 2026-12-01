@@ -1,13 +1,17 @@
 {
     "name":  "rayclip",
     "private":  true,
-    "version":  "0.1.72",
+    "version":  "0.1.73",
     "type":  "module",
     "scripts":  {
+                    "start":  "node scripts/rayclip.mjs user",
                     "dev":  "vite",
                     "build":  "tsc --noEmit \u0026\u0026 vite build",
                     "preview":  "vite preview",
-                    "tauri":  "tauri"
+                    "tauri":  "tauri",
+                    "app:dev":  "tauri dev",
+                    "app:build":  "tauri build",
+                    "app:agent":  "node scripts/rayclip.mjs agent"
                 },
     "dependencies":  {
                          "@crabnebula/tauri-plugin-drag":  "^2.1.0",

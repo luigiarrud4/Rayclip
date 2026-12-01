@@ -278,6 +278,76 @@ fn sibling(exe: &Path, sufixo: &str) -> PathBuf {
     PathBuf::from(nome)
 }
 
+/// Substitui um arquivo em uma única operação do Windows. O executável atual
+/// pode continuar mapeado pelo processo; MOVEFILE_REPLACE_EXISTING mantém o
+/// nome antigo disponível até a troca ser concluída.
+fn replace_path_atomic(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        REPLACEFILE_WRITE_THROUGH,
+    };
+    let source_w: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination_w: Vec<u16> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if destination.exists() {
+        let backup = destination.with_file_name(format!(
+            ".{}.{}.bak",
+            destination
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("rayclip"),
+            uuid::Uuid::new_v4()
+        ));
+        let backup_w: Vec<u16> = backup.as_os_str().encode_wide().chain(Some(0)).collect();
+        let replaced = unsafe {
+            ReplaceFileW(
+                destination_w.as_ptr(),
+                source_w.as_ptr(),
+                backup_w.as_ptr(),
+                REPLACEFILE_WRITE_THROUGH,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if replaced != 0 {
+            let _ = std::fs::remove_file(backup);
+            return Ok(());
+        }
+        let replace_error = std::io::Error::last_os_error();
+        let moved = unsafe {
+            MoveFileExW(
+                source_w.as_ptr(),
+                destination_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        return if moved != 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "ReplaceFileW: {replace_error}; MoveFileExW: {}",
+                std::io::Error::last_os_error()
+            ))
+        };
+    }
+    let ok = unsafe {
+        MoveFileExW(
+            source_w.as_ptr(),
+            destination_w.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -399,12 +469,14 @@ pub fn instalar(
             ));
         }
     }
-    if let Err(e) = std::fs::rename(exe, &old) {
+    if let Err(e) = std::fs::copy(exe, &old) {
         let _ = std::fs::remove_file(&staged);
-        return Err(format!("cannot replace the exe in {} ({e})", pasta(exe)));
+        return Err(format!(
+            "cannot back up the current exe in {} ({e})",
+            pasta(exe)
+        ));
     }
-    if let Err(e) = std::fs::rename(&staged, exe) {
-        let _ = std::fs::rename(&old, exe); // devolve o que estava rodando
+    if let Err(e) = replace_path_atomic(&staged, exe) {
         let _ = std::fs::remove_file(&staged);
         return Err(format!("cannot replace the exe in {} ({e})", pasta(exe)));
     }
@@ -412,12 +484,16 @@ pub fn instalar(
         Ok(bytes) if sha256_hex(&bytes) == calculado => Ok(()),
         _ => {
             // Sumiu/alterou depois do swap: o antigo volta.
-            let _ = std::fs::remove_file(exe);
-            let _ = std::fs::rename(&old, exe);
-            Err(
-                "the new version was blocked or removed after installing, usually by antivirus. Rayclip stayed on the version you have"
-                    .to_string(),
-            )
+            match replace_path_atomic(&old, exe) {
+                Ok(()) => Err(
+                    "the new version was blocked or removed after installing, usually by antivirus. Rayclip stayed on the version you have"
+                        .to_string(),
+                ),
+                Err(error) => Err(format!(
+                    "the new version failed verification ({error}); the previous executable is preserved at {}",
+                    old.display()
+                )),
+            }
         }
     }
 }
@@ -504,7 +580,7 @@ pub fn relaunch(exe: &Path) -> Result<(), String> {
 
 fn desfazer(exe: &Path, motivo: String) -> String {
     let old = sibling(exe, ".old");
-    match std::fs::rename(&old, exe) {
+    match replace_path_atomic(&old, exe) {
         Ok(()) => format!("{motivo}. Rayclip stayed on the version you have"),
         Err(e) => format!(
             "{motivo}, and the previous version could not be put back ({e}). It is at {}",
@@ -547,7 +623,26 @@ pub fn concluir_atualizacao(pid: u32) {
 pub fn limpar_inicio() {
     if let Some(exe) = exe_atual() {
         let _ = std::fs::remove_file(sibling(&exe, ".update"));
-        let _ = std::fs::remove_file(sibling(&exe, ".old"));
+        recuperar_backup(&exe);
+    }
+}
+
+fn recuperar_backup(exe: &Path) {
+    let old = sibling(exe, ".old");
+    if !old.exists() {
+        return;
+    }
+    if !parece_exe(exe) {
+        match replace_path_atomic(&old, exe) {
+            Ok(()) => log("update: backup anterior restaurado na inicializacao"),
+            Err(error) => log(&format!(
+                "update: nao foi possivel restaurar {}; backup preservado em {}",
+                error,
+                old.display()
+            )),
+        }
+    } else if let Err(error) = std::fs::remove_file(&old) {
+        log(&format!("update: backup antigo nao foi removido ({error})"));
     }
 }
 
@@ -686,8 +781,8 @@ mod tests {
         let staged = sibling(&exe, ".update");
         std::fs::write(&staged, novo).unwrap();
         let old = sibling(&exe, ".old");
-        std::fs::rename(&exe, &old).unwrap();
-        std::fs::rename(&staged, &exe).unwrap();
+        std::fs::copy(&exe, &old).unwrap();
+        replace_path_atomic(&staged, &exe).unwrap();
 
         assert_eq!(std::fs::read(&exe).unwrap(), novo);
         assert_eq!(std::fs::read(&old).unwrap(), b"rodando");
@@ -700,14 +795,32 @@ mod tests {
     fn limpeza_apaga_sobras() {
         let d = tmp("limpa");
         let exe = d.join("rayclip.exe");
-        std::fs::write(&exe, b"atual").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
         std::fs::write(sibling(&exe, ".update"), b"parcial").unwrap();
         std::fs::write(sibling(&exe, ".old"), b"velho").unwrap();
         let _ = std::fs::remove_file(sibling(&exe, ".update"));
-        let _ = std::fs::remove_file(sibling(&exe, ".old"));
+        recuperar_backup(&exe);
         assert!(!sibling(&exe, ".update").exists());
         assert!(!sibling(&exe, ".old").exists());
-        assert_eq!(std::fs::read(&exe).unwrap(), b"atual");
+        assert!(parece_exe(&exe));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recupera_backup_quando_o_executavel_sumiu_ou_esta_invalido() {
+        let d = tmp("recover");
+        let exe = d.join("rayclip.exe");
+        let old = sibling(&exe, ".old");
+        std::fs::copy(std::env::current_exe().unwrap(), &old).unwrap();
+        recuperar_backup(&exe);
+        assert!(parece_exe(&exe));
+        assert!(!old.exists());
+
+        std::fs::write(&exe, b"exe truncado").unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &old).unwrap();
+        recuperar_backup(&exe);
+        assert!(parece_exe(&exe));
+        assert!(!old.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

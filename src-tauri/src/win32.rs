@@ -13,7 +13,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
-    SetForegroundWindow, SetTimer, ShowWindow, SwitchToThisWindow, SW_HIDE, SW_SHOW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SwitchToThisWindow, HWND_NOTOPMOST,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW,
 };
 
 /// Monotonic clipboard change counter. Cheap: no clipboard read required.
@@ -507,6 +508,31 @@ pub fn shell_open(target: &str) -> bool {
 pub fn hide_now(h: isize) {
     if h != 0 {
         unsafe { ShowWindow(h as HWND, SW_HIDE) };
+    }
+}
+
+/// Alterna a janela entre topmost e normal sem pedir ao tao para reaplicar os
+/// estilos. Durante um arrasto OLE, ficar sempre no topo cobre a janela-alvo
+/// (por exemplo, o canvas do Paint) e impede que ela receba o drop.
+pub fn set_topmost(h: isize, topmost: bool) {
+    if h == 0 {
+        return;
+    }
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
+    unsafe {
+        SetWindowPos(
+            h as HWND,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -1285,13 +1311,29 @@ fn send_ctrl_v() -> u32 {
         tecla(VK_V, KEYEVENTF_KEYUP),
         tecla(VK_CONTROL, KEYEVENTF_KEYUP),
     ];
-    unsafe {
+    let sent = unsafe {
         SendInput(
             entradas.len() as u32,
             entradas.as_ptr(),
             std::mem::size_of::<INPUT>() as i32,
         )
+    };
+    if sent > 0 && sent < entradas.len() as u32 {
+        // SendInput pode reportar um prefixo do lote. Solta as duas teclas em
+        // uma chamada de recuperação para não deixar Ctrl/V presos no sistema.
+        let liberacoes = [
+            tecla(VK_V, KEYEVENTF_KEYUP),
+            tecla(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        unsafe {
+            let _ = SendInput(
+                liberacoes.len() as u32,
+                liberacoes.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
     }
+    sent
 }
 
 /// Foca a janela alvo e cola com Ctrl+V. Devolve `true` se a colagem foi enviada
@@ -1307,9 +1349,10 @@ pub fn paste_into(hwnd: isize) -> bool {
     unsafe {
         if h.is_null() || IsWindow(h) == 0 {
             // Sem alvo conhecido: cola onde o foco estiver.
-            send_ctrl_v();
-            crate::log("paste_into: sem alvo, colado no foco atual");
-            return true;
+            let sent = send_ctrl_v();
+            let ok = sent == 4;
+            crate::log(&format!("paste_into: sem alvo, SendInput={sent}/4"));
+            return ok;
         }
         if GetForegroundWindow() != h {
             // Uma tentativa só, com o truque de AttachThreadInput, e depois
@@ -1321,17 +1364,15 @@ pub fn paste_into(hwnd: isize) -> bool {
             }
         }
         let ok = GetForegroundWindow() == h;
-        if ok {
-            send_ctrl_v();
-        }
+        let sent = if ok { send_ctrl_v() } else { 0 };
+        let enviado = sent == 4;
         crate::log(&format!(
-            "paste_into: alvo={} fg_ok={} espera={}ms total={:?}",
+            "paste_into: alvo={} fg_ok={ok} SendInput={sent}/4 espera={}ms total={:?}",
             hwnd,
-            ok,
             esperou,
             t0.elapsed()
         ));
-        ok
+        enviado
     }
 }
 
@@ -1808,4 +1849,11 @@ unsafe extern "system" fn clip_proc(
     lparam: isize,
 ) -> isize {
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Arrasto textual nativo: entrega `CF_UNICODETEXT` diretamente pelo OLE,
+/// sem passar pela conversão de `DataTransfer` do Chromium/WebView2.
+#[cfg(windows)]
+pub fn drag_text(text: &str) -> Result<bool, String> {
+    rayclip_drag_text_ole::drag_text(text)
 }

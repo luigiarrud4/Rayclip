@@ -22,14 +22,19 @@ use std::time::Duration;
 use base64::Engine as _;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
-/// Última resposta recebida pela rota `rayclip://webmeta/<b64>`.
-static RESPOSTA: Mutex<Option<String>> = Mutex::new(None);
+/// Resposta recebida pela rota local, associada ao token da requisição ativa.
+static RESPOSTA: Mutex<Option<(String, String)>> = Mutex::new(None);
+static PEDIDO_ATIVO: Mutex<Option<String>> = Mutex::new(None);
 /// Uma janela escondida por vez: duas ao mesmo tempo brigam por memória e foco.
 static OCUPADO: AtomicBool = AtomicBool::new(false);
 
-struct OcupadoGuard;
+struct OcupadoGuard(String);
 impl Drop for OcupadoGuard {
     fn drop(&mut self) {
+        let mut ativo = PEDIDO_ATIVO.lock().unwrap_or_else(|e| e.into_inner());
+        if ativo.as_deref() == Some(self.0.as_str()) {
+            *ativo = None;
+        }
         OCUPADO.store(false, Ordering::SeqCst);
     }
 }
@@ -42,15 +47,31 @@ pub fn ocupado() -> bool {
     OCUPADO.load(Ordering::SeqCst)
 }
 
-/// Chamada pela rota do protocolo: a página devolveu as URLs encontradas.
-pub fn receber(b64: &str) {
+/// Chamada pela rota do protocolo: aceita somente a resposta do pedido ativo.
+/// Uma navegação atrasada de um WebView já encerrado não pode contaminar a
+/// próxima consulta.
+pub fn receber(payload: &str) {
+    let Some((token, b64)) = payload.split_once('/') else {
+        return;
+    };
+    if PEDIDO_ATIVO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        != Some(token)
+    {
+        return;
+    }
     let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(b64) else {
         return;
     };
     let Ok(json) = String::from_utf8(bytes) else {
         return;
     };
-    *RESPOSTA.lock().unwrap_or_else(|e| e.into_inner()) = Some(json);
+    let mut resposta = RESPOSTA.lock().unwrap_or_else(|e| e.into_inner());
+    if resposta.is_none() {
+        *resposta = Some((token.to_string(), json));
+    }
 }
 
 /// Script injetado a cada passo. Idempotente: marca `__rayclipMeta` antes de
@@ -94,7 +115,7 @@ const SCRIPT: &str = r#"
     window.__rayclipMeta = 1;
     var b = btoa(unescape(encodeURIComponent(JSON.stringify(out.slice(0, 4)))))
       .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-    location.replace('http://rayclip.localhost/webmeta/' + b);
+    location.replace('http://rayclip.localhost/webmeta/__RAYCLIP_TOKEN__/' + b);
   } catch (e) {}
 })()
 "#;
@@ -102,12 +123,19 @@ const SCRIPT: &str = r#"
 /// Abre a janela invisível, espera as URLs e fecha. Bloqueia a thread chamadora
 /// (chame de dentro de uma thread, nunca da UI).
 pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
+    if !crate::linkmeta::url_permitida(url) {
+        crate::log("webmeta: URL nao publica recusada");
+        return None;
+    }
     let alvo: tauri::Url = url.parse().ok()?;
     if OCUPADO.swap(true, Ordering::SeqCst) {
         return None;
     }
-    let _ocupado = OcupadoGuard;
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    *PEDIDO_ATIVO.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+    let _ocupado = OcupadoGuard(token.clone());
     *RESPOSTA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let script = SCRIPT.replace("__RAYCLIP_TOKEN__", &token);
     let rotulo = format!(
         "webmeta-{}",
         std::time::SystemTime::now()
@@ -127,6 +155,7 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
     let cancelada_ui = cancelada.clone();
     let app_janela = app.clone();
     let rot_janela = rotulo.clone();
+    let token_janela = token.clone();
     let pedido = app.run_on_main_thread(move || {
         if *cancelada_ui.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = envio.send(Err("pedido de webmeta cancelado".into()));
@@ -144,7 +173,15 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
                 .visible(false)
                 .skip_taskbar(true)
                 .decorations(false)
-                .inner_size(1100.0, 800.0);
+                .inner_size(1100.0, 800.0)
+                .on_navigation({
+                    let token = token_janela;
+                    move |url| {
+                        let retorno_local = url.host_str() == Some("rayclip.localhost")
+                            && url.path().starts_with(&format!("/webmeta/{token}/"));
+                        retorno_local || crate::linkmeta::url_permitida(url.as_str())
+                    }
+                });
         // Mesmos argumentos da janela principal: o ambiente do WebView2 é um só
         // por processo, e argumentos diferentes fazem o `build()` falhar com
         // `HRESULT(0x8007139F)` (tauri#11144).
@@ -200,10 +237,14 @@ pub fn buscar(app: &AppHandle, url: &str) -> Option<Vec<String>> {
         for _ in 0..ESPERA_MAX {
             std::thread::sleep(Duration::from_millis(PASSO_MS));
             n_passos += 1;
-            let _ = j.eval(SCRIPT);
-            if let Some(json) = RESPOSTA.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                achado = Some(json);
-                break;
+            let _ = j.eval(&script);
+            if let Some((resposta_token, json)) =
+                RESPOSTA.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                if resposta_token == token {
+                    achado = Some(json);
+                    break;
+                }
             }
         }
     }

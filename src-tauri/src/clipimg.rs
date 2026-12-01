@@ -96,6 +96,7 @@ fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), S
     }
 
     unsafe {
+        use windows_sys::Win32::Graphics::Gdi::DeleteObject;
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW,
             SetClipboardData,
@@ -158,6 +159,10 @@ fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), S
             // ---- CF_BITMAP (HBITMAP) via DIB section ----
             let hbitmap = make_bitmap(w, h, &dib)?;
             if SetClipboardData(CF_BITMAP, hbitmap).is_null() {
+                // O Windows só assume a propriedade do HBITMAP quando
+                // SetClipboardData tem sucesso. Em falha, libertar o handle
+                // evita acumular objetos GDI em tentativas repetidas.
+                let _ = DeleteObject(hbitmap);
                 return Err("SetClipboardData(CF_BITMAP) failed".into());
             }
             crate::log(&format!(

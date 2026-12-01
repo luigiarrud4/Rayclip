@@ -7,6 +7,9 @@ nativa real de clipboard.
 > **Documentação completa:** [`DOCUMENTACAO.md`](DOCUMENTACAO.md) — arquitetura,
 > módulos, modelo de dados, segurança, funcionalidades e o registro de **como
 > cada problema difícil foi diagnosticado e resolvido** (com as medições).
+>
+> **Auditoria técnica e histórico de correções (30/11/2026):**
+> [`docs/AUDITORIA_TECNICA_E_HISTORICO_2026-11-30.md`](docs/AUDITORIA_TECNICA_E_HISTORICO_2026-11-30.md) — inventário funcional, causas, correções, testes executados, hash da build instalada e roteiro para retomar sem repetir verificações.
 
 ## 1. Engenharia reversa — Raycast para Windows (2.13.1)
 
@@ -1502,11 +1505,23 @@ Medido: abrir e clicar em outro app **32–40 ms depois** → escondida em ~10 m
 
 ```bash
 npm install
-npm run tauri dev        # desenvolvimento (janela aparece via Alt+Space)
-npm run tauri build      # instalador NSIS em src-tauri/target/release/bundle/
+npm start                # uso normal: compila Release e abre sem localhost
+npm run app:agent        # trabalho de desenvolvimento/IA: inicia Vite + Tauri
+npm run app:build        # gera Release + instalador NSIS
 ```
 
-Binário debug já compilado: `src-tauri/target/debug/rayclip.exe`.
+O launcher `scripts/rayclip.mjs` define a variável de ambiente `RAYCLIP_MODE`
+antes de iniciar o aplicativo e separa os dois fluxos:
+
+- `RAYCLIP_MODE=user` (padrão de `npm start`): compila a versão Release e abre
+  `src-tauri/target/release/rayclip.exe`. O frontend vai embutido no executável;
+  não precisa de Vite, Node em execução, internet nem `localhost:1420`.
+- `RAYCLIP_MODE=agent` (padrão de `npm run app:agent`): inicia o modo de
+  desenvolvimento com Vite em `localhost:1420`, hot reload e ferramentas de debug.
+
+Assim, a pessoa que só quer usar o Rayclip executa `npm start`; a IA/desenvolvedor
+usa `npm run app:agent`. Não abra `src-tauri/target/debug/rayclip.exe` diretamente:
+ele continua dependendo do Vite e agora avisa quando o servidor está ausente.
 
 ### Limitações
 

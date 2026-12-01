@@ -2,6 +2,7 @@
 
 use crate::store::Entry;
 use clipboard_win::{formats, Clipboard, Getter, Setter};
+use image::GenericImageView;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -117,19 +118,24 @@ fn is_ignored_app(app: &str) -> bool {
     IGNORED_APPS.iter().any(|a| low.contains(a))
 }
 
-pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> Option<Captured> {
-    let _guard = Clipboard::new_attempts(6).ok()?;
+pub fn read_current(
+    ignore_password_managers: bool,
+    capture_sensitive: bool,
+) -> Result<Option<Captured>, ()> {
+    // Falha ao abrir o clipboard pode ser apenas contenção temporária. O watcher
+    // precisa distinguir isso de um formato vazio/ignorado para poder tentar de novo.
+    let _guard = Clipboard::new_attempts(6).map_err(|_| ())?;
 
     // `capture_sensitive` (Settings → Privacy) manda guardar mesmo o que o
     // app de origem marcou como sigiloso: gerenciador de senha, aba anônima
     // do navegador, conteúdo com "não monitore isto".
     if !capture_sensitive && is_sensitive() {
-        return None;
+        return Ok(None);
     }
     if ignore_password_managers && !capture_sensitive {
         if let Some(app) = crate::win32::clipboard_owner_process() {
             if is_ignored_app(&app) {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -140,7 +146,7 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
         && formats::FileList.read_clipboard(&mut files).is_ok()
         && !files.is_empty()
     {
-        return Some(Captured::Files(files));
+        return Ok(Some(Captured::Files(files)));
     }
     if file_list_size.is_some_and(|size| size > MAX_FILE_LIST_BYTES) {
         crate::log("capture: lista de arquivos recusada (clipboard acima de 4 MiB)");
@@ -156,7 +162,7 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
                 && raw.len() > 13
                 && &raw[..3] == b"GIF"
             {
-                return Some(Captured::Gif(raw));
+                return Ok(Some(Captured::Gif(raw)));
             }
         }
     }
@@ -167,7 +173,25 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
             && bmp.len() > 1024
             && bmp.len() <= IMAGE_MAX
         {
-            return Some(Captured::Image(bmp));
+            return Ok(Some(Captured::Image(bmp)));
+        }
+    }
+
+    // Muitos aplicativos publicam somente CF_DIB/CF_DIBV5 (HGLOBAL), sem o
+    // HBITMAP CF_BITMAP. Não basta consultar Bitmap: esses formatos são
+    // independentes e são comuns em navegadores, Office e ferramentas gráficas.
+    for format in [17u32, 8u32] {
+        // CF_DIBV5 primeiro, depois CF_DIB
+        let size = clipboard_win::raw::size(format).map(|n| n.get());
+        if !size.is_some_and(|n| (40..=IMAGE_MAX).contains(&n)) {
+            continue;
+        }
+        let mut dib = Vec::new();
+        if formats::RawData(format).read_clipboard(&mut dib).is_ok() {
+            if let Some(png) = dib_to_png(&dib) {
+                crate::log(&format!("capture: imagem recebida via DIB format={format}"));
+                return Ok(Some(Captured::Image(png)));
+            }
         }
     }
 
@@ -176,7 +200,7 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
         if text_size.is_some_and(|size| size > MAX_CLIPBOARD_TEXT_BYTES) {
             crate::log("capture: texto recusado (clipboard acima de 8 MiB)");
         }
-        return None;
+        return Ok(None);
     }
     let mut text = String::new();
     if formats::Unicode.read_clipboard(&mut text).is_ok() {
@@ -203,14 +227,14 @@ pub fn read_current(ignore_password_managers: bool, capture_sensitive: bool) -> 
                     .ok()
                     .map(|_| String::from_utf8_lossy(&buf).into_owned())
             });
-            return Some(Captured::Text {
+            return Ok(Some(Captured::Text {
                 text: trimmed.to_string(),
                 html,
                 rtf,
-            });
+            }));
         }
     }
-    None
+    Ok(None)
 }
 
 pub fn looks_like_link(s: &str) -> bool {
@@ -305,6 +329,90 @@ fn bitmap_clipboard_size_valid(w: i32, h: i32, planes: u16, bits_per_pixel: u16)
         return false;
     };
     pixels <= IMAGE_MAX_PIXELS && bytes <= IMAGE_MAX as u64
+}
+
+/// Converte CF_DIB/CF_DIBV5 em PNG após validar cabeçalho, dimensões, stride e
+/// tamanho do buffer. O DIB não possui BITMAPFILEHEADER; o decoder BMP precisa
+/// desse prefixo para interpretar o mesmo conteúdo com limites explícitos.
+fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    if dib.len() < 40 || dib.len() > IMAGE_MAX {
+        return None;
+    }
+    let u16_at = |offset: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(
+            dib.get(offset..offset + 2)?.try_into().ok()?,
+        ))
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            dib.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let i32_at = |offset: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(
+            dib.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let header = u32_at(0)? as usize;
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || header > dib.len() {
+        return None;
+    }
+    let width = i32_at(4)?;
+    let height = i32_at(8)?;
+    let planes = u16_at(12)?;
+    let bpp = u16_at(14)?;
+    let compression = u32_at(16)?;
+    let image_size = u32_at(20)? as usize;
+    let height_abs = height.checked_abs()? as u64;
+    if width <= 0
+        || height_abs == 0
+        || planes != 1
+        || !matches!(bpp, 24 | 32)
+        || !matches!(compression, 0 | 3)
+        || (compression == 3 && header == 40 && bpp != 32)
+    {
+        return None;
+    }
+    let pixels = (width as u64).checked_mul(height_abs)?;
+    if pixels == 0 || pixels > IMAGE_MAX_PIXELS {
+        return None;
+    }
+    let row_bits = (width as u64).checked_mul(bpp as u64)?;
+    let stride = row_bits.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
+    let pixel_bytes = stride.checked_mul(height_abs)?;
+    if pixel_bytes > IMAGE_MAX as u64 || (image_size != 0 && image_size < pixel_bytes as usize) {
+        return None;
+    }
+    // BITMAPINFOHEADER + três máscaras RGB para BI_BITFIELDS. V4/V5 já
+    // carregam as máscaras dentro do próprio cabeçalho.
+    let masks = if compression == 3 && header == 40 {
+        12usize
+    } else {
+        0usize
+    };
+    let pixel_offset = header.checked_add(masks)?;
+    if pixel_offset.checked_add(pixel_bytes as usize)? > dib.len() {
+        return None;
+    }
+    let file_size = 14usize.checked_add(dib.len())?;
+    if file_size > u32::MAX as usize || pixel_offset + 14 > u32::MAX as usize {
+        return None;
+    }
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 4]);
+    bmp.extend_from_slice(&((pixel_offset + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+
+    let image = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let (w, h) = image.dimensions();
+    if !dimensoes_de_imagem_validas(w, h) {
+        return None;
+    }
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(png.into_inner())
 }
 
 /// CF_BITMAP é um HBITMAP, não um HGLOBAL. O getter de clipboard-win converte
@@ -616,8 +724,8 @@ pub fn write_plain_text(text: &str) -> Result<(), String> {
 
 /// Put an entry's content back on the system clipboard.
 pub fn write_entry(entry: &Entry, image: Option<&[u8]>, plain_text: bool) -> Result<(), String> {
-    let _guard = Clipboard::new_attempts(8).map_err(|e| e.to_string())?;
     if !entry.paths.is_empty() && !plain_text {
+        let _guard = Clipboard::new_attempts(8).map_err(|e| e.to_string())?;
         let list = entry.paths.clone();
         formats::FileList
             .write_clipboard(&list[..])
@@ -626,42 +734,30 @@ pub fn write_entry(entry: &Entry, image: Option<&[u8]>, plain_text: bool) -> Res
     }
     if let Some(bytes) = image {
         if !plain_text {
+            // `clipimg` abre e esvazia o clipboard diretamente via Win32.
+            // Não manter `Clipboard` aberto aqui: OpenClipboard falharia e a
+            // colagem de imagens ficaria indisponível.
             return crate::clipimg::write_image_bytes(bytes);
         }
     }
+    let _guard = Clipboard::new_attempts(8).map_err(|e| e.to_string())?;
     let text = entry
         .text
         .clone()
+        .or_else(|| entry.ocr_text.clone())
         .or_else(|| entry.paths.first().cloned())
         .unwrap_or_default();
     formats::Unicode
         .write_clipboard(&text)
         .map_err(|e| e.to_string())?;
-    if !plain_text {
-        // Guarda tudo o que veio do original (como o Raycast "saves every
-        // original format"): HTML (rich text) e RTF.
-        if let Some(html) = &entry.html {
-            if !html.is_empty() {
-                if let Some(fmt) = formats::Html::new() {
-                    let _ = fmt.write_clipboard(html);
-                }
-            }
-        }
-        if let Some(rtf) = &entry.rtf {
-            if !rtf.is_empty() {
-                if let Some(fmt) = clipboard_win::raw::register_format("Rich Text Format") {
-                    // RawData::write_clipboard usa raw::set, que ESVAZIA o
-                    // clipboard antes: texto e HTML iam embora. set_without_clear
-                    // acrescenta o formato. RTF no clipboard é ANSI com NUL.
-                    let mut bytes = rtf.as_bytes().to_vec();
-                    if !bytes.ends_with(b"\0") {
-                        bytes.push(0);
-                    }
-                    let _ = clipboard_win::raw::set_without_clear(fmt.get(), &bytes);
-                }
-            }
-        }
-    }
+    // Para entradas de texto, publica somente CF_UNICODETEXT. Reemitir HTML/RTF
+    // capturados pode entregar ao destino um formato rico incompleto ou
+    // incompatível (RTF original pode nem ser UTF-8); vários aplicativos dão
+    // prioridade a esses formatos e deixam de colar, embora o texto Unicode
+    // esteja íntegro. Aspas, barras, acentos, símbolos e quebras de linha devem
+    // ser dados literais, nunca reinterpretados como marcação.
+    // `html`/`rtf` continuam armazenados na entrada para eventual uso futuro,
+    // mas não são anunciados no clipboard até existir serialização segura.
     Ok(())
 }
 
@@ -687,6 +783,27 @@ mod testes {
         assert!(!bitmap_clipboard_size_valid(i32::MAX, 1, 1, 32));
         assert!(!bitmap_clipboard_size_valid(100, 100, 0, 32));
         assert!(!bitmap_clipboard_size_valid(100, 100, 1, 0));
+    }
+
+    #[test]
+    fn converte_dib_sem_bitmapfileheader_e_rejeita_dimensoes_invalidas() {
+        let mut dib = vec![0u8; 44];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib[20..24].copy_from_slice(&4u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&[0, 0, 255, 255]); // BGRA vermelho
+
+        let png = dib_to_png(&dib).expect("DIB válido deve ser convertido");
+        let image = image::load_from_memory(&png).unwrap();
+        assert_eq!(image.dimensions(), (1, 1));
+        assert_eq!(image.to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+
+        dib[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
+        assert!(dib_to_png(&dib).is_none());
     }
 
     #[test]

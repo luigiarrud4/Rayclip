@@ -343,6 +343,58 @@ async fn drag_files(state: State<'_, AppState>, id: String) -> Result<Vec<String
     .map_err(|e| e.to_string())?
 }
 
+/// Prepara o arrasto de uma seleção inteira. Cada entrada pode representar um
+/// ou vários arquivos; a ordem da seleção e a ordem interna de cada entrada são
+/// preservadas. Itens sem arquivo são ignorados, mas uma seleção sem arquivos
+/// é recusada para não iniciar um OLE vazio.
+#[tauri::command]
+async fn drag_files_many(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let (entries, dir) = {
+        let store = lock_store(&state.store);
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for id in ids.into_iter().filter(|id| seen.insert(id.clone())) {
+            let Some(entry) = store.get(&id).cloned() else {
+                return Err(format!("entry not found: {id}"));
+            };
+            let image = if entry.has_image {
+                store.image_bytes(&id)
+            } else {
+                None
+            };
+            entries.push((id, entry, image));
+        }
+        (entries, store.dir.clone())
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut paths = Vec::new();
+        for (id, entry, image) in entries {
+            if entry.paths.is_empty() && !entry.has_image && caminho_do_texto(&entry).is_none() {
+                continue;
+            }
+            match arquivos_da_entrada(&entry, image, &dir, &id) {
+                Ok(mut encontrados) => paths.append(&mut encontrados),
+                Err(e) => return Err(e),
+            }
+        }
+        if paths.is_empty() {
+            return Err("selection contains no draggable files".into());
+        }
+        // Uma mesma origem pode aparecer em mais de uma entrada do histórico.
+        let mut seen = std::collections::HashSet::new();
+        paths.retain(|p| seen.insert(p.clone()));
+        Ok(paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Roda numa thread de bloqueio: o hover da lista chama isto para adiantar o
 /// payload, e ler um `.zip` grande no meio do laço de eventos congelava a janela.
 #[tauri::command]
@@ -398,8 +450,13 @@ fn monta_payload(
             img
         } else {
             let tmp = std::env::temp_dir().join(format!("rayclip-drag-{id}.{ext}"));
-            encode_image(&img, is_gif, &tmp.to_string_lossy(), &ext)?;
-            let lido = read_drag_file(&tmp);
+            // O `?` direto deixava um arquivo parcial em %TEMP% quando o encode
+            // ou a leitura falhava. A closure captura o erro para que a limpeza
+            // aconteça em todos os caminhos, inclusive antes do retorno.
+            let lido = (|| {
+                encode_image(&img, is_gif, &tmp.to_string_lossy(), &ext)?;
+                read_drag_file(&tmp)
+            })();
             let _ = std::fs::remove_file(&tmp);
             lido?
         }
@@ -478,9 +535,29 @@ fn monta_payload(
         return Err("conteudo grande demais para arrastar".into());
     }
     let link = entry.kind == "link";
+    let texto_diag = texto
+        .as_deref()
+        .map(|t| {
+            format!(
+                " text_chars={} first_codepoint={:?}",
+                t.chars().count(),
+                t.chars().next().map(u32::from)
+            )
+        })
+        .unwrap_or_default();
+    // Não registrar o nome derivado do texto: em entradas textuais, o título
+    // pode conter o próprio conteúdo copiado. O diagnóstico deve conter só
+    // metadados e nunca revelar a frase arrastada.
+    let descricao = if texto.is_some() {
+        "texto".to_string()
+    } else {
+        format!("{stem}.{ext}")
+    };
     crate::log(&format!(
-        "drag payload: {stem}.{ext} {mime} {} bytes",
-        bytes.len()
+        "drag payload: {descricao} {mime} {} bytes text_payload={}{}",
+        bytes.len(),
+        texto.is_some(),
+        texto_diag
     ));
     Ok(DragPayload {
         name: format!("{stem}.{ext}"),
@@ -498,11 +575,17 @@ fn caminho_do_texto(entry: &crate::store::Entry) -> Option<std::path::PathBuf> {
     if texto.is_empty() || texto.lines().count() > 1 {
         return None;
     }
-    let limpo = texto.trim_matches('"').trim_matches('\'').trim();
-    if limpo.len() < 4 || !limpo.contains(':') {
+    // Aspas externas significam que o usuário está carregando uma string
+    // literal (por exemplo, um caminho citado para colar em outro app), não
+    // pedindo ao Rayclip para transformar o conteúdo em um arquivo CF_HDROP.
+    // Remover as aspas aqui fazia o destino receber uma imagem/arquivo em vez
+    // do texto exato que estava no histórico.
+    let citado = (texto.starts_with('"') && texto.ends_with('"'))
+        || (texto.starts_with('\'') && texto.ends_with('\''));
+    if citado || texto.len() < 4 || !texto.contains(':') {
         return None;
     }
-    let p = std::path::PathBuf::from(limpo);
+    let p = std::path::PathBuf::from(texto);
     if p.is_file() {
         Some(p)
     } else {
@@ -544,15 +627,59 @@ fn mime_of_path(p: &std::path::Path) -> String {
 
 /// O arrasto começou de verdade (o `dragstart` do Chromium aceitou o payload).
 #[tauri::command]
-fn drag_start() {
-    crate::log("drag: comecou");
+fn drag_start(
+    app: AppHandle,
+    text_length: Option<usize>,
+    first_codepoint: Option<u32>,
+    formats: Option<Vec<String>>,
+) {
+    if let Some(length) = text_length {
+        crate::log(&format!(
+            "drag: texto iniciou chars={length} first_codepoint={first_codepoint:?} formats={:?}",
+            formats.unwrap_or_default()
+        ));
+    } else {
+        crate::log("drag: comecou");
+    }
     ARRASTANDO.store(true, Ordering::SeqCst);
+    // A janela normal fica sempre no topo. Durante OLE isso cobre o destino
+    // (Paint/Explorer) e o Windows não consegue entregar o drop a ele.
+    win32::set_topmost(main_hwnd(&app), false);
+}
+
+/// Inicia arrasto textual nativo no thread principal do Windows. O WebView2
+/// não participa da publicação do formato: o OLE recebe `CF_UNICODETEXT` direto.
+#[tauri::command]
+fn drag_text(app: AppHandle, text: String) -> Result<(), String> {
+    if text.len() > MAX_ARRASTO_TEXTO {
+        return Err("texto grande demais para arrastar".into());
+    }
+    crate::log(&format!(
+        "drag OLE text: solicitado chars={} first_codepoint={:?}",
+        text.chars().count(),
+        text.chars().next().map(u32::from)
+    ));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let result = win32::drag_text(&text);
+        match result {
+            Ok(true) => crate::log("drag OLE text: dropped CF_UNICODETEXT"),
+            Ok(false) => crate::log("drag OLE text: cancelled"),
+            Err(ref e) => crate::log(&format!("drag OLE text: failed: {e}")),
+        }
+        let _ = tx.send(result.map(|_| ()));
+    })
+    .map_err(|e| format!("schedule native text drag: {e}"))?;
+    rx.recv()
+        .map_err(|e| format!("native text drag thread ended: {e}"))?
 }
 
 /// O frontend avisa quando o arrasto terminou — enquanto durar, a janela não
 /// pode se esconder (o foco vai para o Explorer e o app se fecharia no meio).
 #[tauri::command]
-fn drag_end() {
+fn drag_end(app: AppHandle) {
+    // Restaura a política normal antes de liberar a proteção contra hide.
+    win32::set_topmost(main_hwnd(&app), true);
     ARRASTANDO.store(false, Ordering::SeqCst);
 }
 
@@ -566,7 +693,15 @@ async fn save_settings(
     app: AppHandle,
     settings: settings::Settings,
 ) -> Result<Vec<String>, String> {
+    // O frontend salva em debounce; vários toggles rápidos podem gerar invokes
+    // simultâneos. Uma revisão evita que um snapshot antigo termine por último
+    // e sobrescreva as preferências mais recentes no disco.
+    let revision = SETTINGS_SAVE_REVISION.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn_blocking(move || {
+        let _serial = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if revision != SETTINGS_SAVE_REVISION.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         let state = app.state::<AppState>();
         let inicio = std::time::Instant::now();
         // Estado **anterior** (o que está valendo), para aplicar só o que mudou.
@@ -725,12 +860,13 @@ async fn system_status(app: AppHandle, force: Option<bool>) -> Result<serde_json
             }
         }
     }
-    let (encrypted_db, db_path, key_error) = {
+    let (encrypted_db, db_path, key_error, degraded) = {
         let store = lock_store(&state.store);
         (
             store.encrypted,
             store.dir.join(store::DB_FILE).to_string_lossy().to_string(),
             store.key_error.clone(),
+            store.encrypted && store.degraded,
         )
     };
     let valor = serde_json::json!({
@@ -739,6 +875,7 @@ async fn system_status(app: AppHandle, force: Option<bool>) -> Result<serde_json
         "elevated": sysinteg::is_elevated(),
         "winTransparency": sysinteg::windows_transparency(),
         "encrypted": encrypted_db,
+        "degraded": degraded,
         "keyError": key_error,
         "version": env!("CARGO_PKG_VERSION"),
         "dbPath": db_path,
@@ -882,16 +1019,17 @@ fn lock_paste() -> std::sync::MutexGuard<'static, ()> {
 
 /// Cola, e se o primeiro `SendInput` não saiu com o alvo na frente, tenta de
 /// novo (o Raycast faz o mesmo com `MaxPasteAttempts`).
-fn paste_with_retry(target: isize) {
+fn paste_with_retry(target: isize) -> bool {
     for tentativa in 1..=2 {
         if win32::paste_into(target) {
-            return;
+            return true;
         }
         log(&format!(
             "paste_into: tentativa {tentativa} falhou, repetindo"
         ));
         std::thread::sleep(Duration::from_millis(25));
     }
+    false
 }
 
 fn lock_store(m: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
@@ -1051,6 +1189,8 @@ static INSTALANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Quantos `reload()` já foram tentados sem a página voltar a dar sinal.
 static TENTATIVAS_RELOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETTINGS_SAVE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 #[tauri::command]
 fn heartbeat() {
@@ -1787,7 +1927,7 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
             .and_then(|l| l.url.clone())
             .or_else(|| e.text.clone())
             .unwrap_or_default();
-        let permissao = url.starts_with("http://") || url.starts_with("https://");
+        let permissao = linkmeta::url_permitida(&url);
         // Só vale a pena quando falta a capa (título ruim sozinho não paga o
         // custo de um render).
         let falta_capa = link.map(|l| l.image_path.is_none()).unwrap_or(true);
@@ -1962,6 +2102,7 @@ async fn ocr_disponivel() -> Result<bool, String> {
 #[tauri::command]
 async fn copy_ocr_text(app: AppHandle, id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _trava = lock_paste();
         let state = app.state::<AppState>();
         let text = {
             let store = lock_store(&state.store);
@@ -2013,6 +2154,9 @@ async fn import_raycast(app: AppHandle, path: Option<String>) -> Result<usize, S
             if !store.encrypted {
                 return Err("encrypted database is not available".into());
             }
+            if store.degraded {
+                return Err("history database is in recovery mode; import is unavailable".into());
+            }
             let mut cfg = lock_settings(&state.settings).clone();
             if need > store.max_entries {
                 let target = [100usize, 300, 500, 1000, 2000, 5000]
@@ -2031,20 +2175,19 @@ async fn import_raycast(app: AppHandle, path: Option<String>) -> Result<usize, S
             }
         }
         let handle = app.clone();
-        let total = {
+        let report = {
             let mut store = lock_store(&state.store);
-            let mut last = 0usize;
             let mut progress = |done: usize, total: usize| {
                 if done == total || done % 100 == 0 {
                     log(&format!("import: {done}/{total}"));
                 }
-                last = total;
             };
-            import::run(&handle, &mut store, &dir, &mut progress);
-            last
+            import::run(&handle, &mut store, &dir, &mut progress)?
         };
         notify_changed(&app);
-        Ok(total)
+        // A interface exibe "Imported N items": devolva os realmente inseridos,
+        // não o total de grupos encontrados (que inclui duplicados/invalidos).
+        Ok(report.added)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2243,6 +2386,7 @@ fn reusa_entrada(app: &AppHandle, id: &str) {
 #[tauri::command]
 async fn copy_entry(app: AppHandle, id: String, plain_text: bool) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _trava = lock_paste();
         let state = app.state::<AppState>();
         copy_entry_inner(&app, &state, &id, plain_text)
     })
@@ -2320,9 +2464,32 @@ async fn paste_many(
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _trava = lock_paste();
+        // Remove IDs repetidos sem alterar a ordem escolhida. A validação
+        // completa acontece antes da primeira colagem para evitar falha parcial
+        // por item removido enquanto a operação estava sendo preparada.
+        let mut vistos = std::collections::HashSet::new();
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| vistos.insert(id.clone()))
+            .collect();
         if ids.is_empty() {
             return Err("nothing selected".into());
         }
+        {
+            let store = lock_store(&state.store);
+            for id in &ids {
+                let entry = store
+                    .get(id)
+                    .ok_or_else(|| format!("entry not found: {id}"))?;
+                if entry.has_image && store.image_bytes(id).is_none() {
+                    return Err(format!("image data is missing: {id}"));
+                }
+            }
+        }
+        // A trava cobre desde a primeira escrita do clipboard até o último
+        // Ctrl+V. Antes, o primeiro item era escrito fora da trava e a thread
+        // de sequência começava depois: outra colagem/cópia podia intercalar.
         let target = state.last_foreground.load(Ordering::SeqCst);
         let count = ids.len();
         log(&format!("paste_many n={count} target_hwnd={target}"));
@@ -2350,25 +2517,25 @@ async fn paste_many(
             });
         }
 
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            let _trava = lock_paste();
-            for (i, id) in ids.iter().enumerate() {
-                if i > 0 {
-                    let state = handle.state::<AppState>();
-                    if let Err(e) = copy_entry_inner(&handle, &state, id, plain_text) {
-                        log(&format!("paste_many copy {id}: {e}"));
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(90));
-                }
-                paste_with_retry(target);
-                if i + 1 < count {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
+        for (i, id) in ids.iter().enumerate() {
+            if i > 0 {
+                copy_entry_inner(&app, &state, id, plain_text)?;
+                // Alguns destinos pedem formatos do clipboard de forma
+                // assíncrona; dê tempo para consumirem o item anterior antes
+                // de substituir os formatos pelo próximo.
+                std::thread::sleep(Duration::from_millis(120));
             }
-            let _ = handle.emit("clipboard:multi-pasted", count);
-        });
+            if !paste_with_retry(target) {
+                return Err(format!(
+                    "could not send paste shortcut for item {} of {count}",
+                    i + 1
+                ));
+            }
+            if i + 1 < count {
+                std::thread::sleep(Duration::from_millis(350));
+            }
+        }
+        let _ = app.emit("clipboard:multi-pasted", count);
         Ok(count)
     })
     .await
@@ -2389,6 +2556,12 @@ async fn paste_files(
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _trava = lock_paste();
+        let mut vistos = std::collections::HashSet::new();
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| vistos.insert(id.clone()))
+            .collect();
         if ids.is_empty() {
             return Err("nothing selected".into());
         }
@@ -2416,6 +2589,10 @@ async fn paste_files(
                 }
             }
         }
+        // Entradas diferentes podem apontar para o mesmo arquivo original.
+        // CF_HDROP deve conter cada caminho uma única vez, preservando a ordem.
+        let mut caminhos_vistos = std::collections::HashSet::new();
+        caminhos.retain(|path| caminhos_vistos.insert(path.clone()));
         let count = caminhos.len();
         log(&format!("paste_files n={count} target_hwnd={target}"));
 
@@ -2460,12 +2637,10 @@ async fn paste_files(
             });
         }
 
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            let _trava = lock_paste();
-            paste_with_retry(target);
-            let _ = handle.emit("clipboard:multi-pasted", count);
-        });
+        if !paste_with_retry(target) {
+            return Err("could not send paste shortcut for the selected files".into());
+        }
+        let _ = app.emit("clipboard:multi-pasted", count);
         Ok(count)
     })
     .await
@@ -3040,6 +3215,7 @@ async fn paste_entry(
     keep_open: Option<bool>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _trava = lock_paste();
         let state = app.state::<AppState>();
         let target = state.last_foreground.load(Ordering::SeqCst);
         log(&format!("paste_entry id={id} target_hwnd={target}"));
@@ -3062,14 +3238,13 @@ async fn paste_entry(
                 hide_fast(&win, main_hwnd(&app));
             }
         }
-        std::thread::spawn(move || {
-            let _trava = lock_paste();
-            if keep_open {
-                // A janela continua aberta: dá um instante para o painel pintar.
-                std::thread::sleep(Duration::from_millis(45));
-            }
-            paste_with_retry(target);
-        });
+        if keep_open {
+            // A janela continua aberta: dá um instante para o painel pintar.
+            std::thread::sleep(Duration::from_millis(45));
+        }
+        if !paste_with_retry(target) {
+            return Err("could not send paste shortcut to the target window".into());
+        }
         Ok(())
     })
     .await
@@ -3103,21 +3278,25 @@ async fn rename_entry(app: AppHandle, id: String, title: String) -> Result<Mudan
         let state = app.state::<AppState>();
         let clean: String = title.trim().chars().take(300).collect();
         let mut store = lock_store(&state.store);
-        let changed = store.entries.iter_mut().find(|e| e.id == id).map(|e| {
-            e.title = clean.clone();
-            e.clone()
-        });
-        if let Some(e) = changed {
-            store.touch(&e);
-            log(&format!(
-                "rename_entry {} [{}] -> {:?}",
-                e.id, e.kind, clean
-            ));
-        }
-        mudanca_com(0, store.entries.len())
+        let mut changed = store
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "entry not found".to_string())?;
+        changed.title = clean.clone();
+        store.try_touch(&changed)?;
+        *store
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .expect("entry checked above") = changed.clone();
+        log(&format!(
+            "rename_entry {} [{}] -> {:?}",
+            changed.id, changed.kind, clean
+        ));
+        Ok(mudanca_com(0, store.entries.len()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3171,45 +3350,58 @@ async fn move_pinned(app: AppHandle, id: String, up: bool) -> Result<Mudanca, St
 #[tauri::command]
 async fn update_entry_content(app: AppHandle, id: String, text: String) -> Result<Mudanca, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        const MAX_EDIT_BYTES: usize = 16 * 1024 * 1024;
+        if text.len() > MAX_EDIT_BYTES {
+            return Err("edited content exceeds the 16 MiB limit".into());
+        }
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        let snap = match store.entries.iter_mut().find(|e| e.id == id) {
-            Some(e) => {
-                let old_title = e.title.clone();
-                e.size_bytes = text.len() as u64;
-                // O hash acompanha o conteúdo, senão recopiar o texto editado
-                // criaria uma entrada paralela em vez de reusar esta.
-                e.hash = crate::capture::hash_of(&["text", text.as_str()]);
-                if e.title == old_title
-                    && (e.kind == "text"
-                        || e.kind == "link"
-                        || e.kind == "email"
-                        || e.kind == "color")
-                {
-                    e.title = crate::capture::one_line(&text);
-                }
-                e.text = Some(text.clone());
-                Some(e.clone())
-            }
-            None => None,
-        };
-        if let Some(e) = snap {
-            store.touch(&e);
-            log(&format!("update_content {} ({} bytes)", e.id, e.size_bytes));
+        let mut updated = store
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "entry not found".to_string())?;
+        let old_title = updated.title.clone();
+        updated.size_bytes = text.len() as u64;
+        // O hash acompanha o conteúdo, senão recopiar o texto editado
+        // criaria uma entrada paralela em vez de reusar esta.
+        updated.hash = crate::capture::hash_of(&["text", text.as_str()]);
+        if updated.title == old_title
+            && (updated.kind == "text"
+                || updated.kind == "link"
+                || updated.kind == "email"
+                || updated.kind == "color")
+        {
+            updated.title = crate::capture::one_line(&text);
         }
+        updated.text = Some(text.clone());
+        // A edição substitui o conteúdo rico também; manter HTML/RTF antigos
+        // faria Copy/Paste publicar o texto anterior mesmo após salvar a edição.
+        updated.html = None;
+        updated.rtf = None;
+        store.try_touch(&updated)?;
+        *store
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .expect("entry checked above") = updated.clone();
+        log(&format!(
+            "update_content {} ({} bytes)",
+            updated.id, updated.size_bytes
+        ));
         let result = mudanca_com(0, store.entries.len());
         drop(store);
         notify_changed(&app);
-        result
+        Ok(result)
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// Escreve texto puro no clipboard (usado por "Copy Color as…" e afins).
 #[tauri::command]
 async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _trava = lock_paste();
         crate::capture::write_plain_text(&text)?;
         // Nossa própria cópia não volta como item novo do histórico.
         let state = app.state::<AppState>();
@@ -3246,13 +3438,11 @@ async fn delete_recent(app: AppHandle, minutes: u32) -> Result<Mudanca, String> 
             "delete_recent {minutes}min -> {} entradas",
             doomed.len()
         ));
-        for id in &doomed {
-            store.remove(id);
-        }
-        mudanca_com(doomed.len(), store.entries.len())
+        let removed = store.try_remove_many(&doomed)?;
+        Ok(mudanca_com(removed, store.entries.len()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3261,12 +3451,11 @@ async fn delete_entry(app: AppHandle, id: String) -> Result<Mudanca, String> {
         log(&format!("delete_entry id={id}"));
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        let existia = store.entries.iter().any(|e| e.id == id);
-        store.remove(&id);
-        mudanca_com(if existia { 1 } else { 0 }, store.entries.len())
+        let removed = store.try_remove_many(&[id])?;
+        Ok(mudanca_com(removed, store.entries.len()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// Apaga várias entradas de uma vez (uma única travada do store e uma única
@@ -3277,15 +3466,11 @@ async fn delete_entries(app: AppHandle, ids: Vec<String>) -> Result<Mudanca, Str
         log(&format!("delete_entries n={}", ids.len()));
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        let antes = store.entries.len();
-        for id in &ids {
-            store.remove(id);
-        }
-        let saiu = antes - store.entries.len();
-        mudanca_com(saiu, store.entries.len())
+        let saiu = store.try_remove_many(&ids)?;
+        Ok(mudanca_com(saiu, store.entries.len()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3294,19 +3479,11 @@ async fn clear_entries(app: AppHandle, keep_pinned: bool) -> Result<Mudanca, Str
         log(&format!("clear_entries keep_pinned={keep_pinned}"));
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
-        let antes = store.entries.len();
-        let kept: Vec<Entry> = store
-            .entries
-            .drain(..)
-            .filter(|e| keep_pinned && e.pinned)
-            .collect();
-        store.entries = kept;
-        store.save();
-        let saiu = antes - store.entries.len();
-        mudanca_com(saiu, store.entries.len())
+        let saiu = store.clear_keep_pinned(keep_pinned)?;
+        Ok(mudanca_com(saiu, store.entries.len()))
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// Texto integral de uma entrada (a lista manda só os primeiros 16 KB).
@@ -3447,29 +3624,49 @@ fn resposta_midia_com(
     let mut fim = total - 1;
     let mut parcial = false;
     if let Some(r) = range {
-        if let Some(resto) = r.trim().strip_prefix("bytes=") {
-            let mut partes = resto.splitn(2, '-');
-            let a = partes.next().unwrap_or("").trim().to_string();
-            let b = partes.next().unwrap_or("").trim().to_string();
-            if a.is_empty() && !b.is_empty() {
-                // sufixo: últimos N bytes
-                let n: u64 = b.parse().unwrap_or(0);
-                ini = total.saturating_sub(n);
-            } else {
-                ini = a.parse().unwrap_or(0);
-                if !b.is_empty() {
-                    fim = b.parse().unwrap_or(total - 1).min(total - 1);
-                }
-            }
-            if ini > fim {
-                return Response::builder()
-                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                    .header("Content-Range", format!("bytes */{total}"))
-                    .body(Vec::new())
-                    .unwrap_or_else(|_| Response::new(Vec::new()));
-            }
-            parcial = true;
+        let invalido = || {
+            Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header("Content-Range", format!("bytes */{total}"))
+                .body(Vec::new())
+                .unwrap_or_else(|_| Response::new(Vec::new()))
+        };
+        let Some(resto) = r.trim().strip_prefix("bytes=") else {
+            return invalido();
+        };
+        // Multipart ranges não são usados pelo player e poderiam pedir uma
+        // alocação grande. Cada resposta entrega no máximo PEDACO bytes.
+        if resto.contains(',') {
+            return invalido();
         }
+        let Some((a, b)) = resto.split_once('-') else {
+            return invalido();
+        };
+        if a.is_empty() {
+            let Ok(n) = b.trim().parse::<u64>() else {
+                return invalido();
+            };
+            if n == 0 {
+                return invalido();
+            }
+            ini = total.saturating_sub(n.min(PEDACO));
+        } else {
+            let Ok(start) = a.trim().parse::<u64>() else {
+                return invalido();
+            };
+            ini = start;
+            if !b.trim().is_empty() {
+                let Ok(end) = b.trim().parse::<u64>() else {
+                    return invalido();
+                };
+                fim = end.min(total - 1);
+            }
+        }
+        if ini >= total || ini > fim {
+            return invalido();
+        }
+        fim = fim.min(ini.saturating_add(PEDACO - 1));
+        parcial = true;
     } else if total > PEDACO {
         // Sem Range num arquivo grande: entrega o primeiro pedaço como parcial.
         fim = PEDACO - 1;
@@ -4242,43 +4439,61 @@ fn source_of_clipboard(media_dir: &std::path::Path) -> (Option<String>, Option<S
     (Some(name), icon)
 }
 
-/// Última sequência de clipboard já processada. `swap` garante que listener e
-/// polling nunca processem a mesma cópia duas vezes.
+/// Última sequência de clipboard concluída. Falhas transitórias ao abrir o
+/// clipboard não avançam este valor, permitindo que o polling tente novamente.
 static LAST_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Uma passada de captura: se a sequência do clipboard mudou, lê o conteúdo e
 /// registra no histórico. Chamada pelo listener do Windows (instantâneo) e pelo
 /// polling de segurança.
 fn capture_cycle(app: &AppHandle) {
-    let seq = win32::sequence_number();
-    if LAST_SEQ.swap(seq, Ordering::SeqCst) == seq {
-        return;
-    }
-
     let state = match app.try_state::<AppState>() {
         Some(s) => s,
         None => return,
     };
-    let was_ours = {
-        let mut g = lock_ignores(&state.ignore_sequences);
-        match g.iter().position(|s| *s == seq) {
-            Some(i) => {
-                g.remove(i);
-                true
-            }
-            None => false,
+    // Serializa a leitura com as cópias/colagens feitas pelo próprio Rayclip.
+    // Sem esta trava, o listener podia acordar o worker entre write_clipboard()
+    // e o registro da sequência em ignore_sequences, capturando o próprio item
+    // do Rayclip como se tivesse sido copiado por outro aplicativo.
+    let (seq, captured) = {
+        let _clipboard_serial = lock_paste();
+        let seq = win32::sequence_number();
+        if LAST_SEQ.load(Ordering::SeqCst) == seq {
+            return;
         }
+
+        let was_ours = {
+            let mut g = lock_ignores(&state.ignore_sequences);
+            match g.iter().position(|s| *s == seq) {
+                Some(i) => {
+                    g.remove(i);
+                    true
+                }
+                None => false,
+            }
+        };
+        if was_ours {
+            LAST_SEQ.store(seq, Ordering::SeqCst);
+            return;
+        }
+        let (ignore_pm, keep_sensitive) = {
+            let cfg = lock_settings(&state.settings);
+            (cfg.ignore_password_managers, cfg.capture_sensitive)
+        };
+        let captured = match capture::read_current(ignore_pm, keep_sensitive) {
+            Ok(captured) => captured,
+            Err(()) => {
+                log("capture: clipboard ocupado; sequencia sera tentada novamente");
+                return;
+            }
+        };
+        // A sequência só é confirmada depois de a abertura/leitura ter sido resolvida.
+        // `Ok(None)` representa conteúdo vazio, formato não suportado ou política de
+        // privacidade; esses casos não devem ficar em retry infinito.
+        LAST_SEQ.store(seq, Ordering::SeqCst);
+        (seq, captured)
     };
-    if was_ours {
-        return;
-    }
-    let (ignore_pm, keep_sensitive) = {
-        let cfg = lock_settings(&state.settings);
-        (cfg.ignore_password_managers, cfg.capture_sensitive)
-    };
-    let Some(captured) = capture::read_current(ignore_pm, keep_sensitive) else {
-        return;
-    };
+    let Some(captured) = captured else { return };
     let (source, source_icon) = {
         let media_dir = lock_store(&state.store).media_dir();
         source_of_clipboard(&media_dir)
@@ -4294,27 +4509,46 @@ fn capture_cycle(app: &AppHandle) {
             thumb,
         } = built;
         let is_image = entry.kind == "image";
-        let new_id = entry.id.clone();
-        let is_new = {
+        let stored = {
             let mut store = lock_store(&state.store);
-            let dup = store.entries.iter().any(|e| e.hash == entry.hash);
-            store.add(entry);
-            match (image, thumb) {
-                (Some(img), Some(th)) => store.put_image(&new_id, &img, Some(&th)),
-                (Some(img), None) => store.put_image(&new_id, &img, None),
-                (None, Some(th)) => store.put_thumb(&new_id, &th),
-                (None, None) => {}
+            let (stored_id, duplicate) = match store.try_add(entry) {
+                Ok(result) => result,
+                Err(error) => {
+                    log(&format!("capture: entrada nao persistida: {error}"));
+                    LAST_SEQ.store(seq.wrapping_sub(1), Ordering::SeqCst);
+                    return;
+                }
+            };
+            // Uma duplicata reaproveita os blobs do registro original. Gravar
+            // novamente com o ID recém-gerado criava blobs órfãos no banco.
+            if !duplicate {
+                let saved = match (image.as_deref(), thumb.as_deref()) {
+                    (Some(img), Some(th)) => store.try_put_image(&stored_id, img, Some(th)),
+                    (Some(img), None) => store.try_put_image(&stored_id, img, None),
+                    (None, Some(th)) => store.try_put_thumb(&stored_id, th),
+                    (None, None) => Ok(()),
+                };
+                if let Err(error) = saved {
+                    store.remove(&stored_id);
+                    log(&format!(
+                        "capture: midia de {stored_id} nao persistida: {error}"
+                    ));
+                    LAST_SEQ.store(seq.wrapping_sub(1), Ordering::SeqCst);
+                    return;
+                }
             }
-            !dup
+            (stored_id, !duplicate)
         };
+        LAST_SEQ.store(seq, Ordering::SeqCst);
+        let (stored_id, is_new) = stored;
         if is_new {
             if visible_now(app) {
                 let _ = app.emit("clipboard:new", ());
             }
             if is_image {
-                run_ocr_for(app.clone(), new_id.clone(), false);
+                run_ocr_for(app.clone(), stored_id.clone(), false);
             }
-            run_link_for(app.clone(), new_id, false);
+            run_link_for(app.clone(), stored_id, false);
         }
     }
 }
@@ -4791,7 +5025,9 @@ pub fn run() {
             simular_bandeja,
             tray_rect,
         drag_files,
+        drag_files_many,
             drag_start,
+            drag_text,
             drag_end,
             search_entries,
             heartbeat,
@@ -5222,6 +5458,38 @@ mod arrasto {
         assert!(r.is_err(), "texto puro não tem caminho");
     }
 
+    #[test]
+    fn payload_de_arrasto_preserva_aspas_no_inicio_sem_converter_em_arquivo() {
+        let conteudo = "\"\"frase iniciada por aspas\" e texto normal";
+        let e = entry_vazio("text", conteudo);
+        assert!(caminho_do_texto(&e).is_none());
+
+        let payload = monta_payload(&e, None, "texto-com-aspas").unwrap();
+        assert_eq!(payload.text.as_deref(), Some(conteudo));
+        assert_eq!(payload.mime, "text/plain");
+        assert_eq!(b64_decode(&payload.data).unwrap(), conteudo.as_bytes());
+    }
+
+    #[test]
+    fn caminho_existente_entre_aspas_permanece_texto_literal_no_arrasto() {
+        let caminho =
+            std::env::temp_dir().join(format!("rayclip-caminho-citado-{}.png", std::process::id()));
+        std::fs::write(&caminho, b"arquivo de teste").unwrap();
+        let conteudo = format!("\"{}\"", caminho.display());
+        let e = entry_vazio("text", &conteudo);
+
+        // Sem as aspas, o recurso legado continua convertendo um caminho real
+        // em arquivo. Com aspas, a intenção é texto literal e deve preservá-las.
+        assert_eq!(caminho_do_texto(&e), None);
+        let sem_aspas = entry_vazio("text", &caminho.to_string_lossy());
+        assert_eq!(caminho_do_texto(&sem_aspas), Some(caminho.clone()));
+
+        let payload = monta_payload(&e, None, "caminho-citado").unwrap();
+        assert_eq!(payload.text.as_deref(), Some(conteudo.as_str()));
+        assert_eq!(b64_decode(&payload.data).unwrap(), conteudo.as_bytes());
+        let _ = std::fs::remove_file(&caminho);
+    }
+
     /// Entrada com `paths` entrega o arquivo, sem ler byte nenhum.
     #[test]
     fn caminho_da_entrada_vem_de_paths() {
@@ -5325,6 +5593,28 @@ mod arrasto {
         let r = resposta_midia(&f, Some("bytes=500-600"));
         assert_eq!(r.status(), 416);
         assert_eq!(r.headers().get("content-range").unwrap(), "bytes */100");
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn range_grande_e_dividido_em_blocos_de_no_maximo_2mb() {
+        let f = arquivo_de_teste("rayclip-range-grande.mp4", 3 * 1024 * 1024);
+        let r = resposta_midia(&f, Some("bytes=0-"));
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.body().len(), 2 * 1024 * 1024);
+        assert_eq!(
+            r.headers().get("content-range").unwrap(),
+            "bytes 0-2097151/3145728"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn range_malformado_nao_vira_leitura_do_arquivo_inteiro() {
+        let f = arquivo_de_teste("rayclip-range-malformado.mp4", 3 * 1024 * 1024);
+        let r = resposta_midia(&f, Some("bytes=nao-e-um-range"));
+        assert_eq!(r.status(), 416);
+        assert!(r.body().is_empty());
         let _ = std::fs::remove_file(&f);
     }
 

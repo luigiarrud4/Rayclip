@@ -120,33 +120,28 @@ pub fn baixar_capa(
 }
 
 pub fn url_permitida(url: &str) -> bool {
-    let Some((esquema, resto)) = url.split_once("://") else {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
         return false;
     };
-    let esquema = esquema.to_ascii_lowercase();
-    if esquema != "http" && esquema != "https" {
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return false;
     }
-    let autoridade = resto.split(['/', '?', '#']).next().unwrap_or("");
-    // sem userinfo (`http://usuario:senha@host/`)
-    let host_porta = match autoridade.rsplit_once('@') {
-        Some((_, h)) => h,
-        None => autoridade,
-    };
-    let host = if let Some(fim) = host_porta.strip_prefix('[') {
-        match fim.split_once(']') {
-            Some((h, _)) => h.to_string(),
-            None => return false,
-        }
-    } else {
-        host_porta.split(':').next().unwrap_or("").to_string()
-    };
-    host_publico(&host)
+    // A URL vem do clipboard. Userinfo e parsing manual de autoridade
+    // permitiam ambiguidades como `user@host` e barras invertidas.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    parsed.host_str().is_some_and(host_publico)
 }
 
 fn host_publico(host: &str) -> bool {
     use std::net::{IpAddr, ToSocketAddrs};
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if h.is_empty() {
         return false;
     }
@@ -211,17 +206,33 @@ fn ip_publico(ip: std::net::IpAddr) -> bool {
                 return ip_publico(V4(v4));
             }
             let s = v6.segments();
-            !(v6.is_loopback()                        // ::1
+            (s[0] & 0xe000 == 0x2000)
+                && !(v6.is_loopback()                        // ::1
                 || v6.is_unspecified()                // ::
                 || s[0] & 0xff00 == 0xff00            // ff00::/8 multicast
                 || s[0] & 0xfe00 == 0xfc00            // fc00::/7 unique local
                 || s[0] & 0xffc0 == 0xfe80            // fe80::/10 link local
                 || s[0] & 0xffc0 == 0xfec0            // fec0::/10 site local
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentacao
+                || (s[0] == 0x2001 && s[1] <= 0x01ff) // IETF special-purpose
                 || s[0] == 0x2002                     // 6to4 (encapsula IPv4)
-                || (s[0] == 0x2001 && s[1] == 0)) // Teredo
+                || (s[0] == 0x2001 && s[1] == 0)      // Teredo
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 well-known
+                || (s[0] == 0x3fff && s[1] & 0xf000 == 0)) // documentacao RFC 9637
         }
     }
+}
+
+fn resolve_public(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    use std::net::ToSocketAddrs;
+    let addresses: Vec<std::net::SocketAddr> = netloc.to_socket_addrs()?.collect();
+    if addresses.is_empty() || addresses.iter().any(|a| !ip_publico(a.ip())) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "link host resolved to a non-public address",
+        ));
+    }
+    Ok(addresses)
 }
 
 /// GET/HEAD com a guarda aplicada **a cada salto**: o `Location` de um 3xx e
@@ -436,6 +447,10 @@ fn agent() -> ureq::Agent {
     ureq::builder()
         .user_agent(UA)
         .timeout(std::time::Duration::from_secs(8))
+        // A validação DNS precisa acontecer no resolvedor usado pela conexão.
+        // Validar antes e deixar o cliente resolver novamente abre uma janela
+        // de DNS rebinding entre a checagem e o connect().
+        .resolver(resolve_public)
         // Sem redirecionamento automatico: `pedir()` segue os saltos um a um,
         // validando o destino de cada um (anti-SSRF).
         .redirects(0)
@@ -948,6 +963,7 @@ fn urlencode(s: &str) -> String {
 /// 403 para ele. O curl.exe existe desde o Windows 10 1803 e passa nessas
 /// paginas; o WinINet do sistema, testado aqui, recebia a pagina de manutencao.
 fn curl_get(url: &str, max: usize) -> Option<(String, Vec<u8>)> {
+    use std::net::ToSocketAddrs;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -965,30 +981,51 @@ __RAYCLIP_CT__";
     if !url_permitida(url) {
         return None;
     }
-    let mut child = Command::new("curl.exe")
-        .args([
-            "-sS",
-            "--max-redirs",
-            "0",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--max-time",
-            "9",
-            "--max-filesize",
-            "3000000",
-            "--compressed",
-            "-A",
-            UA,
-            "-H",
-            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "-H",
-            "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
-            "-w",
-            &format!("{MARCA}%{{content_type}}"),
-            url,
-        ])
+    // O curl usa um resolvedor próprio. Fixamos os IPs já verificados e
+    // desativamos proxies de ambiente, para não haver uma segunda resolução
+    // fora da política anti-SSRF.
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port_or_known_default()?;
+    let addresses: Vec<std::net::SocketAddr> =
+        (host.as_str(), port).to_socket_addrs().ok()?.collect();
+    if addresses.is_empty() || addresses.iter().any(|a| !ip_publico(a.ip())) {
+        return None;
+    }
+    let mut command = Command::new("curl.exe");
+    command.args([
+        "-sS",
+        "--noproxy",
+        "*",
+        "--max-redirs",
+        "0",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-time",
+        "9",
+        "--max-filesize",
+        "3000000",
+        "--compressed",
+        "-A",
+        UA,
+        "-H",
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "-H",
+        "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+        "-w",
+        &format!("{MARCA}%{{content_type}}"),
+    ]);
+    for address in addresses {
+        let ip = match address.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        command.arg("--resolve").arg(format!("{host}:{port}:{ip}"));
+    }
+    let mut child = command
+        .arg(url)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())
@@ -1348,6 +1385,9 @@ mod tests {
             "http://[fe80::1]/",
             "http://[fd00::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[2001:20::1]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[3fff::1]/",
             "http://intranet/",
             "http://servidor.lan/",
             "http://printer.local/",
@@ -1358,6 +1398,9 @@ mod tests {
             "file:///C:/Windows/win.ini",
             "javascript:alert(1)",
             "http://user:senha@127.0.0.1/",
+            "http://usuario:senha@example.com/",
+            "http:\\127.0.0.1\\admin",
+            "http://example.com@127.0.0.1/",
             "http://2130706433/",
         ];
         for u in maus {
@@ -1377,6 +1420,16 @@ mod tests {
         for u in bons {
             assert!(url_permitida(u), "deveria aceitar {u}");
         }
+    }
+
+    #[test]
+    fn resolvedor_rejeita_ip_privado_no_instante_da_conexao() {
+        assert!(resolve_public("127.0.0.1:80").is_err());
+        assert!(resolve_public("192.168.1.1:443").is_err());
+        assert_eq!(
+            resolve_public("8.8.8.8:443").unwrap()[0].ip(),
+            "8.8.8.8".parse::<std::net::IpAddr>().unwrap()
+        );
     }
 
     /// O corpo do `curl_get` e separado da marca de content-type pela **ultima**

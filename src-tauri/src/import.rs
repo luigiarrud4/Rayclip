@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 use crate::store::{Entry, Store};
 
+const MAX_IMPORT_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_IMPORT_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORT_IMAGE_PIXELS: u64 = 9_000_000;
+
 #[derive(Default, Debug)]
 pub struct Report {
     pub total: usize,
@@ -24,28 +28,31 @@ pub struct Report {
 struct Tx(Option<crate::sqlite::Db>);
 
 impl Tx {
-    fn begin(db: Option<crate::sqlite::Db>) -> Self {
+    fn begin(db: Option<crate::sqlite::Db>) -> Result<Self, String> {
         if let Some(d) = db.as_ref() {
-            let _ = d.exec("BEGIN IMMEDIATE;");
+            d.exec("BEGIN IMMEDIATE;")?;
         }
-        Tx(db)
+        Ok(Tx(db))
     }
 
     /// Fecha o lote a cada 200 itens e abre outro (não deixa um só de 1,4 GB).
-    fn batch(&mut self, i: usize) {
+    fn batch(&mut self, i: usize, after_commit: impl FnOnce()) -> Result<(), String> {
         if i > 0 && i % 200 == 0 {
             if let Some(d) = self.0.as_ref() {
-                let _ = d.exec("COMMIT;");
-                let _ = d.exec("BEGIN IMMEDIATE;");
+                d.exec("COMMIT;")?;
+                after_commit();
+                d.exec("BEGIN IMMEDIATE;")?;
             }
         }
+        Ok(())
     }
 
-    fn commit(mut self) {
+    fn commit(mut self) -> Result<(), String> {
         if let Some(d) = self.0.as_ref() {
-            let _ = d.exec("COMMIT;");
+            d.exec("COMMIT;")?;
         }
         self.0 = None;
+        Ok(())
     }
 }
 
@@ -111,6 +118,22 @@ fn scan(dir: &Path) -> Vec<File> {
             "txt" => Kind::Txt,
             _ => continue,
         };
+        let Ok(metadata) = e.metadata() else {
+            continue;
+        };
+        let max = if kind == Kind::Image {
+            MAX_IMPORT_IMAGE_BYTES
+        } else {
+            MAX_IMPORT_TEXT_BYTES
+        };
+        if metadata.len() == 0 || metadata.len() > max {
+            crate::log(&format!(
+                "import: arquivo ignorado por tamanho ({} bytes): {}",
+                metadata.len(),
+                path.display()
+            ));
+            continue;
+        }
         let mtime = e
             .metadata()
             .ok()
@@ -152,7 +175,7 @@ pub fn run(
     store: &mut Store,
     dir: &Path,
     progress: &mut dyn FnMut(usize, usize),
-) {
+) -> Result<Report, String> {
     use tauri::Emitter;
 
     let groups = grouped(scan(dir));
@@ -165,10 +188,16 @@ pub fn run(
     // Uma transação por lote: 1.400 itens sem isso seriam 1.400 fsyncs.
     // O guard fecha/desfaz a transação mesmo se algo der panic no meio:
     // transação aberta presa no processo trava o banco para sempre.
-    let mut tx = Tx::begin(store.db());
+    let mut tx = Tx::begin(store.db())?;
+    // Se um item falhar, desfazemos apenas o lote aberto. Lotes anteriores já
+    // confirmados continuam em memória e no banco, sem estado divergente.
+    let mut snapshot = store.entries.clone();
 
     for (i, (_, files)) in groups.into_iter().enumerate() {
-        tx.batch(i);
+        if let Err(error) = tx.batch(i, || snapshot = store.entries.clone()) {
+            store.entries = snapshot;
+            return Err(format!("could not start import batch: {error}"));
+        }
         let created_at = files.iter().map(|f| f.mtime).max().unwrap_or(0);
         let image = files.iter().find(|f| f.kind == Kind::Image);
         let html = files.iter().find(|f| f.kind == Kind::Html);
@@ -181,20 +210,41 @@ pub fn run(
             import_text(txt, html, rtf, created_at)
         };
         if let Some((mut entry, blob)) = built {
-            if store.entries.iter().any(|e| e.hash == entry.hash) {
+            if !entry.hash.is_empty()
+                && store
+                    .entries
+                    .iter()
+                    .any(|e| !e.hash.is_empty() && e.hash == entry.hash)
+            {
                 report.skipped += 1;
             } else {
                 entry.created_at = created_at;
-                let id = entry.id.clone();
-                store.add(entry);
-                if let Some(bytes) = blob {
-                    store.put_image(&id, &bytes, None);
-                    report.images += 1;
+                let (id, duplicate) = match store.try_add(entry) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        store.entries = snapshot;
+                        return Err(format!("could not save imported entry: {error}"));
+                    }
+                };
+                if duplicate {
+                    report.skipped += 1;
                 } else {
-                    report.texts += 1;
+                    if let Some(bytes) = blob {
+                        if let Err(error) = store.try_put_image(&id, &bytes, None) {
+                            store.entries = snapshot;
+                            return Err(format!("could not save imported image: {error}"));
+                        }
+                        report.images += 1;
+                    } else {
+                        report.texts += 1;
+                    }
+                    report.added += 1;
                 }
-                report.added += 1;
             }
+        } else {
+            // Arquivo inválido, corrompido ou sem conteúdo também precisa entrar
+            // no relatório; não pode desaparecer silenciosamente da contagem.
+            report.skipped += 1;
         }
         if i % 100 == 0 || i + 1 == total {
             progress(i + 1, total);
@@ -204,19 +254,31 @@ pub fn run(
             );
         }
     }
-    tx.commit();
+    if let Err(error) = tx.commit() {
+        store.entries = snapshot;
+        return Err(format!("could not commit imported history: {error}"));
+    }
     crate::log(&format!(
         "import: {} de {} itens ({} imagens, {} textos, {} repetidos)",
         report.added, report.total, report.images, report.texts, report.skipped
     ));
+    Ok(report)
 }
 
 fn import_image(file: &File, created_at: i64) -> Option<(Entry, Option<Vec<u8>>)> {
-    let bytes = std::fs::read(&file.path).ok()?;
-    if bytes.is_empty() {
+    let bytes = read_limited(&file.path, MAX_IMPORT_IMAGE_BYTES).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMPORT_IMAGE_BYTES {
         return None;
     }
-    let (w, h) = image::image_dimensions(&file.path).unwrap_or((0, 0));
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if w == 0 || h == 0 || (w as u64).checked_mul(h as u64)? > MAX_IMPORT_IMAGE_PIXELS {
+        crate::log(&format!("import: imagem com dimensoes recusadas ({w}x{h})"));
+        return None;
+    }
     let id = uuid::Uuid::new_v4().to_string();
     // Mesmo hash da captura (bytes inteiros): a mesma imagem importada e
     // depois copiada de novo nao entra duas vezes.
@@ -255,9 +317,9 @@ fn import_text(
     rtf: Option<&File>,
     created_at: i64,
 ) -> Option<(Entry, Option<Vec<u8>>)> {
-    let raw_html = html.and_then(|f| std::fs::read_to_string(&f.path).ok());
+    let raw_html = html.and_then(|f| read_text_limited(&f.path));
     let plain = txt
-        .and_then(|f| std::fs::read_to_string(&f.path).ok())
+        .and_then(|f| read_text_limited(&f.path))
         .map(|s| s.replace("\r\n", "\n"))
         .filter(|s| !s.trim().is_empty())
         .or_else(|| raw_html.as_deref().and_then(cf_html_text))
@@ -296,7 +358,7 @@ fn import_text(
             gif: false,
             link: None,
             html: raw_html,
-            rtf: rtf.and_then(|f| std::fs::read_to_string(&f.path).ok()),
+            rtf: rtf.and_then(|f| read_text_limited(&f.path)),
             created_at,
             pinned: false,
             pin_order: 0,
@@ -304,6 +366,24 @@ fn import_text(
         },
         None,
     ))
+}
+
+fn read_limited(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(max.min(1024 * 1024) as usize);
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "import file exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_text_limited(path: &Path) -> Option<String> {
+    String::from_utf8(read_limited(path, MAX_IMPORT_TEXT_BYTES).ok()?).ok()
 }
 
 /// Tira o texto legível de um bloco CF_HTML (o formato que o Windows clipboard usa).
@@ -437,7 +517,7 @@ fn strip_tags(html: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::strip_tags;
+    use super::{read_limited, strip_tags, MAX_IMPORT_TEXT_BYTES};
 
     #[test]
     fn ampersand_alone_is_kept() {
@@ -456,5 +536,16 @@ mod tests {
         // o resultado final e trim()ado: a quebra inicial nao sobrevive
         assert_eq!(strip_tags("<br>a<br/>b").unwrap(), "a\nb");
         assert_eq!(strip_tags("um<br>dois<br/>tres").unwrap(), "um\ndois\ntres");
+    }
+
+    #[test]
+    fn leitura_de_importacao_recusa_arquivo_acima_do_limite() {
+        let path =
+            std::env::temp_dir().join(format!("rayclip-import-limit-{}.txt", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_IMPORT_TEXT_BYTES + 1).unwrap();
+        drop(file);
+        assert!(read_limited(&path, MAX_IMPORT_TEXT_BYTES).is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

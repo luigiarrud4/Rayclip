@@ -98,9 +98,9 @@ const BUSCA_MAX: usize = 4 * 1024;
 /// tecla. Aqui o resultado fica em cache: a varredura passa a ser só
 /// `contains` sobre ~1 KB por campo.
 struct Campos {
-    /// `created_at` + `hash` do conteúdo: muda quando a entrada é editada ou
-    /// renomeada, e aí o cache é refeito.
-    stamp: String,
+    /// Assinatura de todos os campos usados na busca. Renomear ou concluir OCR
+    /// não altera necessariamente `created_at`/`hash` do conteúdo.
+    stamp: u64,
     visiveis: [String; 4],
     ocr: Option<String>,
 }
@@ -114,8 +114,9 @@ fn dobra_campo(txt: &str) -> String {
 }
 
 fn monta_campos(e: &Entry) -> Campos {
+    let stamp = stamp_campos(e);
     Campos {
-        stamp: format!("{}|{}", e.created_at, e.hash),
+        stamp,
         visiveis: [
             // O título sintético das imagens ("Image (data)") **não** entra: ele
             // muda com o idioma e procurar "image" casando com toda imagem era
@@ -129,6 +130,17 @@ fn monta_campos(e: &Entry) -> Campos {
     }
 }
 
+fn stamp_campos(e: &Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    e.title.hash(&mut h);
+    e.text.hash(&mut h);
+    e.paths.hash(&mut h);
+    e.source.hash(&mut h);
+    e.ocr_text.hash(&mut h);
+    h.finish()
+}
+
 fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>>,
@@ -138,7 +150,7 @@ fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::s
 
 /// Campos dobrados da entrada, do cache quando possível.
 fn campos(e: &Entry) -> std::sync::Arc<Campos> {
-    let stamp = format!("{}|{}", e.created_at, e.hash);
+    let stamp = stamp_campos(e);
     if let Ok(mapa) = cache().lock() {
         if let Some(c) = mapa.get(&e.id) {
             if c.stamp == stamp {
@@ -363,5 +375,24 @@ mod testes {
         assert!(matched_only_in_ocr(&img, "mercado"));
         // "foto" aparece no título, então não é "só OCR".
         assert!(!matched_only_in_ocr(&img, "foto"));
+    }
+
+    #[test]
+    fn alteracoes_em_campos_pesquisaveis_invalidam_cache() {
+        let mut item = e(
+            "cache-fields-mutation",
+            "text",
+            "titulo antigo",
+            "texto antigo",
+            1,
+        );
+        assert!(matches_query(&item, "titulo antigo"));
+        assert!(!matches_query(&item, "titulo novo"));
+        item.title = "titulo novo".into();
+        assert!(matches_query(&item, "titulo novo"));
+
+        assert!(!matches_query(&item, "ocr novo"));
+        item.ocr_text = Some("texto ocr novo".into());
+        assert!(matches_query(&item, "ocr novo"));
     }
 }

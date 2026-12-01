@@ -187,6 +187,7 @@ export function SettingsPage({
     exe: string;
     winTransparency?: boolean;
     encrypted?: boolean;
+    degraded?: boolean;
     keyError?: string | null;
     dbPath?: string;
   } | null>(null);
@@ -859,6 +860,13 @@ export function SettingsPage({
                 )}
               </div>
             )}
+            {sys?.degraded && (
+              <div className="settings-hint" data-kind="warn">
+                {t(
+                  "The encrypted history database could not be fully verified. Rayclip is preserving the existing database and has blocked history import and clearing to avoid accidental data loss. Back up rayclip.db before attempting recovery."
+                )}
+              </div>
+            )}
             <div className="settings-hint">
               {t(
                 "The 256-bit key lives in rayclip.key, sealed with Windows DPAPI, so only your Windows user can open it — copying the files to another account or computer is useless. Everything (text, HTML/RTF, images) is inside rayclip.db; no loose files are left behind."
@@ -877,7 +885,7 @@ export function SettingsPage({
               <button
                 type="button"
                 className="btn"
-                disabled={!!importing || raycastCount === 0}
+                disabled={!!importing || raycastCount === 0 || !!sys?.degraded}
                 onClick={() => {
                   setImporting({ done: 0, total: raycastCount ?? 0 });
                   void api

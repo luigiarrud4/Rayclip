@@ -91,6 +91,12 @@ export default function App() {
     setZoomArmed(false);
   }, [selectedId]);
   const [selection, setSelection] = useState<string[]>([]);
+  const selectionRef = useRef<string[]>([]);
+  selectionRef.current = selection;
+  // Âncora independente do item em foco/hover. Sem isso, passar o mouse por
+  // outra linha mudava o início do intervalo Shift e deixava a multisseleção
+  // imprevisível.
+  const selectionAnchor = useRef<string | null>(selectedId);
   // Serializa mutações de pin no renderer. O backend também serializa pelo
   // mutex do Store, mas sem isto dois cliques rápidos poderiam calcular o
   // estado desejado a partir do mesmo snapshot antigo.
@@ -113,6 +119,10 @@ export default function App() {
   // Idioma da interface: inglês por padrão, pt-BR quando o usuário escolhe.
   const lang: Lang = cfg?.language === "pt-BR" ? "pt-BR" : "en";
   const t = useMemo(() => makeT(lang), [lang]);
+  // Listeners de montagem permanecem registrados ao trocar o idioma; leem a
+  // tradução atual por ref sem reinicializar a lista e perder sua posição.
+  const tRef = useRef(t);
+  tRef.current = t;
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -153,6 +163,7 @@ export default function App() {
       const seq = ++refreshSeq.current;
       const { query: q, filter: f } = consulta.current;
       const sel = selecionadoRef.current;
+      const idsSelecionados = keepSelection ? selectionRef.current : [];
       const paginaAtual = await api.searchEntries(q, f, 0, PAGE);
       // Uma busca mais nova pode terminar antes desta (teclas rápidas ou
       // eventos do clipboard). Resposta velha nunca pode sobrescrever a atual.
@@ -163,9 +174,12 @@ export default function App() {
       ) return;
       const itemsInicial = paginaAtual.items;
       let items = itemsInicial;
-      if (keepSelection && sel && !items.some((e) => e.id === sel)) {
+      const faltamSelecionados = () =>
+        (sel !== null && !items.some((e) => e.id === sel)) ||
+        idsSelecionados.some((id) => !items.some((e) => e.id === id));
+      if (keepSelection && faltamSelecionados()) {
         let offset = items.length;
-        while (offset < paginaAtual.total) {
+        while (offset < paginaAtual.total && faltamSelecionados()) {
           const next = await api.searchEntries(q, f, offset, PAGE);
           if (
             seq !== refreshSeq.current ||
@@ -174,7 +188,6 @@ export default function App() {
           ) return;
           if (next.items.length === 0) break;
           items = [...items, ...next.items];
-          if (items.some((e) => e.id === sel)) break;
           offset += next.items.length;
         }
       }
@@ -259,7 +272,7 @@ export default function App() {
     void api.getSettings().then(setCfg);
     const subs = [
       listen("clipboard:pasted", () =>
-        report("ok", t("Pasted into the app you came from"))
+        report("ok", tRef.current("Pasted into the app you came from"))
       ),
       listen("clipboard:new", refreshSoon),
       listen("clipboard:changed", refreshSoon),
@@ -291,7 +304,7 @@ export default function App() {
     return () => {
       subs.forEach((p) => p.then((un) => un()));
     };
-  }, [refresh, t]);
+  }, [refresh]);
 
   // Tema e cor de destaque aplicados ao documento inteiro. O fundo translúcido
   // só vale se o Windows tiver os efeitos de transparência ligados.
@@ -320,6 +333,17 @@ export default function App() {
     [entries, query, t]
   );
   const flat = useMemo(() => buckets.flatMap((b) => b.entries), [buckets]);
+  useEffect(() => {
+    // Inicializa ou recupera a âncora quando uma busca/remoção tira a antiga
+    // da lista. Não a atualize em todo hover: Shift+clique usa o último clique
+    // explícito, não a última linha sob o ponteiro.
+    if (
+      selection.length === 0 &&
+      (!selectionAnchor.current || !flat.some((entry) => entry.id === selectionAnchor.current))
+    ) {
+      selectionAnchor.current = selectedId ?? flat[0]?.id ?? null;
+    }
+  }, [flat, selection.length, selectedId]);
   const selected = useMemo(
     () => flat.find((e) => e.id === selectedId) ?? null,
     [flat, selectedId]
@@ -360,10 +384,17 @@ export default function App() {
   /** Botão direito numa entrada abre o painel de ações (como no Raycast). */
   const openActionsFor = useCallback((id: string) => {
     setSelectedId(id);
+    if (!selection.includes(id)) {
+      // Clique direito fora do conjunto troca o alvo; dentro dele mantém as
+      // operações em lote. Sem esta regra, o menu parecia agir sobre a linha
+      // clicada, mas continuava aplicando ações aos itens antigos.
+      setSelection([]);
+      selectionAnchor.current = id;
+    }
     setPanelIndex(0);
     setFmtOpen(false);
     setPanelOpen(true);
-  }, []);
+  }, [selection]);
 
   useEffect(() => {
     if (flat.length === 0) return;
@@ -485,10 +516,10 @@ export default function App() {
   /**
    * Cola várias entradas em ordem (Ctrl/Shift+clique marcam, Enter cola).
    *
-   * Seleção **só de arquivos/imagens** (`paths` no disco ou imagem no banco) vai
-   * por `pasteFiles`: uma `CF_HDROP` com todos os caminhos e **uma** colagem, que
-   * é o que o Explorer entende como "cole estes N arquivos aqui". Qualquer outro
-   * caso (texto, link, cor, misturado) continua colando em sequência.
+   * Seleção composta apenas por arquivos que já existem no disco vai por
+   * `pasteFiles` (uma CF_HDROP). Imagens do histórico, por padrão, são publicadas
+   * como imagens reais em sequência para Word/Paint/editores; o menu oferece
+   * "Paste as Files" quando o usuário quiser materializá-las para o Explorer.
    */
   const pasteSelection = useCallback(
     async (plain = false, keepOpen = false) => {
@@ -496,27 +527,64 @@ export default function App() {
       const asPlain = plain || (cfg?.pastePlainDefault ?? false);
       setPanelOpen(false);
       setFmtOpen(false);
-      const count = selection.length;
-      const escolhidas = selection
-        .map((id) => entries.find((e) => e.id === id))
-        .filter((e): e is Entry => !!e);
+      const ids = selectedEntries.map((entry) => entry.id);
+      if (ids.length !== selection.length) {
+        report("err", t("Selection changed. Please select the items again."));
+        await refresh();
+        return false;
+      }
+      const count = ids.length;
+      const escolhidas = selectedEntries;
       const soArquivos =
         !asPlain &&
         escolhidas.length === count &&
-        escolhidas.every((e) => e.paths.length > 0 || e.hasImage);
-      setSelection([]);
-      await attempt(
+        escolhidas.every((e) => e.paths.length > 0);
+      const ok = await attempt(
         t(soArquivos ? "Paste {n} files" : "Paste {n} items in order", { n: count }),
         () =>
           soArquivos
-            ? api.pasteFiles(selection, keepOpen)
-            : api.pasteMany(selection, asPlain, keepOpen),
+            ? api.pasteFiles(ids, keepOpen)
+            : api.pasteMany(ids, asPlain, keepOpen),
         t(soArquivos ? "{n} files pasted" : "{n} items pasted in order", { n: count })
       );
-      setQuery("");
-      return true;
+      if (ok) {
+        setSelection([]);
+        selectionAnchor.current = selectedId;
+        setQuery("");
+      }
+      return ok;
     },
-    [attempt, cfg?.pastePlainDefault, entries, selection, t]
+    [attempt, cfg?.pastePlainDefault, selectedEntries, selection, selectedId, report, refresh, t]
+  );
+
+  /**
+   * Alternativa explícita para entregar imagens como arquivos no Explorer.
+   * O caminho padrão de imagens usa CF_DIB/PNG e Ctrl+V sequencial, que é o
+   * comportamento esperado por Word, Paint, editores e campos compatíveis.
+   */
+  const pasteSelectionAsFiles = useCallback(
+    async (keepOpen = false) => {
+      if (selection.length < 2 || selectedEntries.length !== selection.length) return false;
+      if (!selectedEntries.every((entry) => entry.paths.length > 0 || entry.hasImage)) return false;
+      const ids = selectedEntries.map((entry) => entry.id);
+      const count = selectedEntries.reduce(
+        (sum, entry) => sum + (entry.paths.length || (entry.hasImage ? 1 : 0)),
+        0
+      );
+      const ok = await attempt(
+        t("Paste {n} files", { n: count }),
+        () => api.pasteFiles(ids, keepOpen),
+        t("{n} files pasted", { n: count })
+      );
+      if (ok) {
+        setSelection([]);
+        selectionAnchor.current = selectedId;
+        setQuery("");
+        setPanelOpen(false);
+      }
+      return ok;
+    },
+    [attempt, selectedEntries, selection, selectedId, t]
   );
 
   const saveAs = useCallback(
@@ -688,6 +756,7 @@ export default function App() {
       const next = Math.min(flat.length - 1, Math.max(0, (idx < 0 ? 0 : idx) + delta));
       setSelectedId(flat[next].id);
       setSelection([]);
+      selectionAnchor.current = flat[next].id;
     },
     [flat, selectedId]
   );
@@ -695,26 +764,29 @@ export default function App() {
   /** Clique normal seleciona; Ctrl alterna; Shift pega o intervalo. */
   const selectWithMods = useCallback(
     (id: string, mods: { ctrl: boolean; shift: boolean }) => {
-      if (mods.shift && selectedId) {
-        const a = flat.findIndex((e) => e.id === selectedId);
+      if (mods.shift && selectionAnchor.current) {
+        const a = flat.findIndex((e) => e.id === selectionAnchor.current);
         const b = flat.findIndex((e) => e.id === id);
         if (a >= 0 && b >= 0) {
           const slice = flat.slice(Math.min(a, b), Math.max(a, b) + 1).map((e) => e.id);
           setSelection(slice);
+          setSelectedId(id);
           return;
         }
       }
       if (mods.ctrl) {
+        selectionAnchor.current = id;
         setSelection((prev) =>
           prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
         );
         setSelectedId(id);
         return;
       }
+      selectionAnchor.current = id;
       setSelectedId(id);
       setSelection([]);
     },
-    [flat, selectedId]
+    [flat]
   );
 
   /** Apaga a seleção múltipla (o diálogo de confirmação chama isto). */
@@ -911,65 +983,87 @@ export default function App() {
         },
       ];
     }
-    const list: Action[] = [
-      ...(selection.length > 1
-        ? [
-            {
-              id: "pin-many",
-              label: t(
-                selectedEntries.length > 0 && selectedEntries.every((entry) => entry.pinned)
-                  ? "Unpin {n} Entries"
-                  : "Pin {n} Entries",
-                { n: selection.length }
-              ),
-              icon: <PinIcon size={15} />,
-              run: () => void pinMany(),
-            },
-            {
-              id: "paste-many",
-              label: t("Paste {n} Items in Order", { n: selection.length }),
-              icon: <PasteIcon size={15} />,
-              keys: keycaps(K.paste),
-              run: () => void pasteSelection(),
-            },
-            {
-              id: "paste-many-keep",
-              label: t("Paste in Order and Keep Window Open"),
-              icon: <PasteIcon size={15} />,
-              keys: keycaps(K.pasteKeepOpen),
-              run: () => void pasteSelection(false, true),
-            },
-            {
-              id: "save-many",
-              label: t("Save {n} Items As…", { n: selection.length }),
+    // Em multisseleção, não misture ações do item focado com ações do conjunto.
+    // Antes era possível selecionar N itens e acidentalmente renomear, copiar,
+    // fixar ou colar apenas o item em foco sem perceber.
+    if (selection.length > 1) {
+      if (selectedEntries.length !== selection.length) return [];
+      return [
+        {
+          id: "pin-many",
+          label: t(
+            selectedEntries.every((entry) => entry.pinned)
+              ? "Unpin {n} Entries"
+              : "Pin {n} Entries",
+            { n: selection.length }
+          ),
+          icon: <PinIcon size={15} />,
+          run: () => void pinMany(),
+        },
+        {
+          id: "paste-many",
+          label: t("Paste {n} Items in Order", { n: selection.length }),
+          icon: <PasteIcon size={15} />,
+          keys: keycaps(K.paste),
+          run: () => void pasteSelection(),
+        },
+        ...(selectedEntries.some((entry) => entry.hasImage) &&
+        selectedEntries.every((entry) => entry.paths.length > 0 || entry.hasImage)
+          ? [{
+              id: "paste-many-files",
+              label: t("Paste as Files"),
               icon: <FileIcon size={15} />,
-              run: () => {
-                setPanelOpen(false);
-                setSaveManyOpen(true);
-              },
-            },
-            {
-              id: "delete-many",
-              label: t("Delete {n} Entries", { n: selection.length }),
-              icon: <TrashIcon size={15} />,
-              keys: keycaps(K.delete),
-              danger: true,
-              run: () => {
-                setPanelOpen(false);
-                setConfirmIds([...selection]);
-              },
-            },
-            {
-              id: "clear-selection",
-              label: t("Clear Selection ({n})", { n: selection.length }),
-              icon: <BulletsIcon size={15} />,
-              run: () => {
-                setSelection([]);
-                setPanelOpen(false);
-              },
-            },
-          ]
-        : []),
+              run: () => void pasteSelectionAsFiles(),
+            }]
+          : []),
+        {
+          id: "paste-many-plain",
+          label: t("Paste as Plain Text"),
+          icon: <TextIcon size={15} />,
+          keys: [...keycaps(K.paste), "⇧"],
+          run: () => void pasteSelection(true),
+        },
+        {
+          id: "paste-many-keep",
+          label: t("Paste in Order and Keep Window Open"),
+          icon: <PasteIcon size={15} />,
+          keys: keycaps(K.pasteKeepOpen),
+          run: () => void pasteSelection(false, true),
+        },
+        {
+          id: "save-many",
+          label: t("Save {n} Items As…", { n: selection.length }),
+          icon: <FileIcon size={15} />,
+          run: () => {
+            setPanelOpen(false);
+            setSaveManyOpen(true);
+          },
+        },
+        {
+          id: "delete-many",
+          label: t("Delete {n} Entries", { n: selection.length }),
+          icon: <TrashIcon size={15} />,
+          keys: keycaps(K.delete),
+          danger: true,
+          run: () => {
+            setPanelOpen(false);
+            setConfirmIds([...selection]);
+          },
+        },
+        {
+          id: "clear-selection",
+          label: t("Clear Selection ({n})", { n: selection.length }),
+          icon: <BulletsIcon size={15} />,
+          run: () => {
+            setSelection([]);
+            selectionAnchor.current = selectedId;
+            setPanelOpen(false);
+          },
+        },
+      ];
+    }
+
+    const list: Action[] = [
       {
         id: "paste",
         label: t("Paste"),
@@ -1214,7 +1308,7 @@ export default function App() {
       });
     }
     return list;
-  }, [selected, paste, copy, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
+  }, [selected, paste, copy, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
 
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
@@ -1266,17 +1360,17 @@ export default function App() {
       const typing =
         !!el &&
         (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
-      if (typing && (e.key === "Backspace" || e.key === "Delete")) return;
-      if (settingsOpen && !typing) {
+      if (settingsOpen) {
         // Com Configuracoes abertas o teclado e dela. Antes so o Esc era
-        // tratado aqui: Delete ainda apagava a entrada selecionada atras da
-        // pagina e os atalhos de colar copiavam por baixo dela.
+        // tratado aqui: os demais atalhos da lista não podem agir por trás da
+        // página, mesmo quando o foco está em um input ou slider.
         if (e.key === "Escape") {
           e.preventDefault();
           setSettingsOpen(false);
         }
         return;
       }
+      if (typing && (e.key === "Backspace" || e.key === "Delete")) return;
       const K = cfg?.inAppKeys ?? DEFAULT_IN_APP_KEYS;
 
       // Reordenar fixados (Ctrl+Shift+↑/↓) vem antes das setas simples.
@@ -1340,13 +1434,14 @@ export default function App() {
         // Seleção múltipla apaga todas as marcadas — e isso pede confirmação.
         if (selection.length > 1) setConfirmIds([...selection]);
         else if (selected) await remove(selected.id);
-      } else if (matchAccel(e, K.rename) && selected) {
+      } else if (matchAccel(e, K.rename) && selected && selection.length <= 1) {
         e.preventDefault();
         startRename(selected.id);
       } else if (
         (e.ctrlKey || e.metaKey) &&
         e.shiftKey &&
         e.key.toLowerCase() === "e" &&
+        selection.length <= 1 &&
         selected?.text
       ) {
         // Editar o conteúdo (Ctrl+Shift+E) — Ctrl+E continua sendo o título.
@@ -1356,10 +1451,10 @@ export default function App() {
         e.preventDefault();
         if (selection.length > 1) await pinMany();
         else await pinOne(selected);
-      } else if (matchAccel(e, K.copyText) && selected?.ocrText) {
+      } else if (matchAccel(e, K.copyText) && selection.length <= 1 && selected?.ocrText) {
         e.preventDefault();
         void api.copyOcrText(selected.id).then(() => flash(t("Image text copied")));
-      } else if (matchAccel(e, K.openLink) && selected?.kind === "link") {
+      } else if (matchAccel(e, K.openLink) && selection.length <= 1 && selected?.kind === "link") {
         e.preventDefault();
         if (selected.text) void api.openUrl(selected.text);
       } else if (e.key === "Escape") {
@@ -1374,6 +1469,11 @@ export default function App() {
           void api.hideWindow();
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected && !typing) {
+        if (selection.length > 1) {
+          e.preventDefault();
+          report("err", t("Copy one item at a time; use Paste for the selected items."));
+          return;
+        }
         const sel = window.getSelection()?.toString();
         if (!sel) {
           e.preventDefault();
@@ -1447,9 +1547,17 @@ export default function App() {
             selection={selection}
             onSelect={selectWithMods}
             // "Preview on hover" desligado = só clique/↑↓ movem a seleção.
-            onHover={cfg?.hoverPreview === false ? () => {} : setSelectedId}
-            onActivate={(id) => void paste(id)}
-            onPaste={(id) => void paste(id)}
+            onHover={cfg?.hoverPreview === false || selection.length > 0 ? () => {} : setSelectedId}
+            onActivate={(id) =>
+              selection.length > 1 && selection.includes(id)
+                ? void pasteSelection()
+                : void paste(id)
+            }
+            onPaste={(id) =>
+              selection.length > 1 && selection.includes(id)
+                ? void pasteSelection()
+                : void paste(id)
+            }
             hasEntries={visible.length > 0}
             totalEntries={total}
             query={query}
@@ -1476,7 +1584,9 @@ export default function App() {
         />
       </div>
       <ActionBar
-        onPaste={() => void paste(selected?.id)}
+        onPaste={() =>
+          selection.length > 1 ? void pasteSelection() : void paste(selected?.id)
+        }
         onActions={() => {
           setPanelIndex(0);
           setPanelOpen(true);

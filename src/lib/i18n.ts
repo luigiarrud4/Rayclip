@@ -129,10 +129,13 @@ const PT: Record<string, string> = {
   "{n} items pasted in order": "{n} itens colados em ordem",
   "Paste {n} files": "Colar {n} arquivos",
   "{n} files pasted": "{n} arquivos colados",
+  "Selection changed. Please select the items again.": "A seleção mudou. Selecione os itens novamente.",
+  "Copy one item at a time; use Paste for the selected items.": "Copie um item por vez; use Colar para os itens selecionados.",
   "Delete {n} entries?": "Apagar {n} entradas?",
 
   // --------------------------------------------------------- ações (painel)
   "Paste as Plain Text": "Colar como texto simples",
+  "Paste as Files": "Colar como arquivos",
   "Paste and Keep Window Open": "Colar e manter a janela aberta",
   "Copy to Clipboard": "Copiar para o clipboard",
   "Rename Entry": "Renomear entrada",
@@ -550,6 +553,8 @@ Object.assign(PT, {
   "Downloading…": "Baixando…",
   "The encrypted database could not be opened, so nothing is being saved this session: {msg}. The application fails closed on purpose — it never writes a key that is not protected by Windows, and never falls back to a predictable one.":
     "O banco cifrado não pôde ser aberto, então nada está sendo salvo nesta sessão: {msg}. O aplicativo falha fechado de propósito — nunca grava uma chave que não esteja protegida pelo Windows, nem cai para uma chave previsível.",
+  "The encrypted history database could not be fully verified. Rayclip is preserving the existing database and has blocked history import and clearing to avoid accidental data loss. Back up rayclip.db before attempting recovery.":
+    "Não foi possível verificar completamente o banco criptografado do histórico. O Rayclip está preservando o banco existente e bloqueou a importação e a limpeza do histórico para evitar perda acidental de dados. Faça uma cópia de segurança de rayclip.db antes de tentar recuperá-lo.",
   "Update {v}": "Atualizar {v}",
   "Update available — click to install": "Atualização disponível — clique para instalar",
   "The update downloads the new rayclip.exe, checks its SHA-256 against the one published in the release, and swaps the file in place. The running exe is only renamed, never overwritten, and the previous version is kept next to it until the next start — so a failed update always leaves you with a working Rayclip. Your history, settings and database are never touched.":

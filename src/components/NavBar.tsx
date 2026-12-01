@@ -71,12 +71,15 @@ export function NavBar({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "ArrowDown") {
         e.preventDefault();
+        e.stopPropagation();
         setIndex((i) => (i + 1) % OPTIONS.length);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        e.stopPropagation();
         setIndex((i) => (i - 1 + OPTIONS.length) % OPTIONS.length);
       } else if (e.key === "Enter") {
         e.preventDefault();
+        e.stopPropagation();
         onFilter(OPTIONS[index].value);
         setOpen(false);
       } else if (e.key === "Escape") {

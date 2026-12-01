@@ -93,6 +93,7 @@ export const systemStatus = (force = false) =>
     exe: string;
     winTransparency?: boolean;
     encrypted?: boolean;
+    degraded?: boolean;
     dbPath?: string;
   }>("system_status", { force });
 /** Consulta a última release do GitHub. `force` ignora o cache de 6 h. */
@@ -102,7 +103,7 @@ export const updateCheck = (force = false) =>
 export const updateInstall = () => invoke<string>("update_install");
 /** Itens disponíveis no histórico do Raycast original. */
 export const raycastImportCount = () => invoke<number>("raycast_import_count");
-/** Importa o histórico do Raycast para o banco cifrado. Devolve o total. */
+/** Importa o histórico do Raycast para o banco cifrado. Devolve os itens inseridos. */
 export const importRaycast = (path?: string) =>
   invoke<number>("import_raycast", { path: path ?? null });
 /** Reclama espaço no arquivo do banco (`VACUUM`). Devolve o tamanho antes/depois. */
@@ -133,7 +134,13 @@ export const dragPayload = (id: string) =>
     link: boolean;
   }>("drag_payload", { id });
 /** Marca o começo/fim do arrasto para a janela não esconder no meio. */
-export const dragStart = () => invoke<void>("drag_start");
+export const dragStart = (diagnostic?: {
+  textLength: number;
+  firstCodepoint: number | null;
+  formats: string[];
+}) => invoke<void>("drag_start", diagnostic ?? {});
+/** Arrasto textual nativo do Windows (`IDataObject` + `CF_UNICODETEXT`). */
+export const dragText = (text: string) => invoke<void>("drag_text", { text });
 export const dragEnd = () => invoke<void>("drag_end");
 /**
  * Caminhos no disco para o arrasto do **sistema** (`CF_HDROP` via OLE).
@@ -143,6 +150,7 @@ export const dragEnd = () => invoke<void>("drag_end");
  * link) — nesse caso a linha continua arrastando pelo Chromium.
  */
 export const dragFiles = (id: string) => invoke<string[]>("drag_files", { id });
+export const dragFilesMany = (ids: string[]) => invoke<string[]>("drag_files_many", { ids });
 
 /**
  * Cola vários **arquivos** de uma vez: uma `CF_HDROP` com todos os caminhos e
