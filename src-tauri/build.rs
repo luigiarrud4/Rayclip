@@ -81,6 +81,7 @@ fn build_sqlcipher() {
         .define("SQLITE_HAS_CODEC", "1")
         .define("SQLCIPHER_CRYPTO_LIBTOMCRYPT", "1")
         .define("SQLITE_EXTRA_INIT", "sqlcipher_extra_init")
+        .define("SQLITE_EXTRA_INIT_MUTEXED", "sqlcipher_extra_init")
         .define("SQLITE_EXTRA_SHUTDOWN", "sqlcipher_extra_shutdown")
         .define("SQLITE_TEMP_STORE", "2")
         .define("SQLITE_THREADSAFE", "1")

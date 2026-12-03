@@ -214,6 +214,9 @@ impl Db {
         let db = Db {
             inner: std::sync::Arc::new(Inner { h: handle }),
         };
+        // Limpa buffers internos do SQLite/SQLCipher antes de liberá-los.
+        // Deve ser ativado depois de sqlite3_key e antes da primeira leitura.
+        db.exec("PRAGMA cipher_memory_security = ON;")?;
         // Falha aqui = chave errada (SQLITE_NOTADB) ou arquivo corrompido.
         db.exec("SELECT count(*) FROM sqlite_master")?;
         Ok(db)
@@ -411,6 +414,8 @@ mod tests {
         let key = [7u8; 32];
         {
             let db = Db::open(&path, &key).unwrap();
+            let memory_security = db.query("PRAGMA cipher_memory_security", &[]).unwrap();
+            assert_eq!(memory_security[0][0].int(), 1);
             db.exec("CREATE TABLE t(x TEXT, n INTEGER);").unwrap();
             db.run(
                 "INSERT INTO t VALUES(?1, ?2)",

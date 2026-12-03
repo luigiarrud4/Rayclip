@@ -2728,7 +2728,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rayclip"
-version = "0.1.73"
+version = "0.1.74"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -2749,12 +2749,14 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "windows-sys 0.60.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "rayclip-drag-text-ole"
 version = "0.1.0"
 dependencies = [
+ "image",
  "windows 0.52.0",
 ]
 
@@ -3335,9 +3337,9 @@ dependencies = [
 
 [[package]]
 name = "sqlcipher-src"
-version = "420.0.0+sqlcipher-4.20.0-sqlite-3.54.1-libtomcrypt-1.18.2"
+version = "421.0.0+sqlcipher-4.21.0-sqlite-3.54.1-libtomcrypt-1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd6b5280ed2593d07b2816ec531821c15c306903bcca224716f1fbcc2bbfedfe"
+checksum = "dbcf02307df45f68565e0dcba007c21db0973d911f1fd5956b24a2cea3f3f899"
 
 [[package]]
 name = "stable_deref_trait"

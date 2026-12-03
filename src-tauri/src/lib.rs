@@ -674,6 +674,218 @@ fn drag_text(app: AppHandle, text: String) -> Result<(), String> {
         .map_err(|e| format!("native text drag thread ended: {e}"))?
 }
 
+/// Entrega os formatos de imagem pelo IDataObject OLE, como espera o Paint.
+#[tauri::command]
+async fn drag_image(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let (entry, bytes, dir) = {
+        let store = lock_store(&state.store);
+        let entry = store
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "entrada não encontrada".to_string())?;
+        let bytes = store
+            .image_bytes(&id)
+            .ok_or_else(|| "imagem não encontrada".to_string())?;
+        (entry, bytes, store.dir.clone())
+    };
+    // O Paint nem sempre pede CF_DIB/PNG durante o drag. Também publicamos
+    // CF_HDROP apontando para um arquivo real, materializado fora da UI e
+    // preservado em <dados>/drag (a limpeza só remove arquivos com mais de 24 h).
+    let (bytes, file_path) = tauri::async_runtime::spawn_blocking(move || {
+        let folder = dir.join("drag");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let path = folder.join(nome_materializado(&entry, &id));
+        if !path.is_file() {
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        }
+        if !path.is_file() {
+            return Err("arquivo temporário da imagem não foi criado".to_string());
+        }
+        Ok::<_, String>((bytes, path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let result = win32::drag_image(&bytes, &file_path);
+        match result {
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Accepted) => {
+                crate::log("drag OLE image: destino confirmou transferencia")
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Cancelled) => {
+                crate::log("drag OLE image: cancelado; fallback ignorado")
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::DroppedWithoutEffect) => {
+                rayclip_drag_text_ole::drag_diagnostic(
+                    "fallback dispatch: single image dropped without effect; resolving target",
+                );
+                let target = win32::drop_target_at_cursor();
+                if target == 0 {
+                    crate::log("drag OLE image: sem efeito e sem janela externa sob o cursor; fallback ignorado");
+                } else {
+                    crate::log(&format!(
+                        "drag OLE image: destino nao confirmou; fallback clipboard para hwnd={target}"
+                    ));
+                    match clipimg::write_image_bytes(&bytes) {
+                        Ok(()) => {
+                            // Restaurar o caminho original que foi confirmado
+                            // funcionando no Paint: uma chamada direta ao
+                            // mesmo helper Win32 de Ctrl+V, sem retry/lock.
+                            let pasted = win32::paste_into(target);
+                            rayclip_drag_text_ole::drag_diagnostic(&format!(
+                                "fallback paste: target={target} foreground_after={} sent={pasted}",
+                                win32::foreground_hwnd()
+                            ));
+                            if pasted {
+                                crate::log("drag image fallback: CF_DIB/CF_DIBV5/PNG publicado e Ctrl+V enviado");
+                            } else {
+                                crate::log("drag image fallback: clipboard publicado, mas Ctrl+V nao foi enviado ao destino");
+                            }
+                        }
+                        Err(e) => crate::log(&format!("drag image fallback: publicar clipboard falhou: {e}")),
+                    }
+                }
+            }
+            Err(ref e) => crate::log(&format!("drag OLE image: failed: {e}")),
+        }
+        let _ = tx.send(result.map(|_| ()));
+    })
+    .map_err(|e| format!("schedule native image drag: {e}"))?;
+    rx.recv()
+        .map_err(|e| format!("native image drag thread ended: {e}"))?
+}
+
+/// Arrasta uma seleção de imagens como lote. Se o destino não aceitar OLE,
+/// repete o fluxo já usado por `paste_many`: publica cada imagem e envia Ctrl+V
+/// em sequência, preservando a ordem da seleção.
+#[tauri::command]
+async fn drag_images(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<bool, String> {
+    let (entries, dir) = {
+        let store = lock_store(&state.store);
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for id in ids.into_iter().filter(|id| seen.insert(id.clone())) {
+            let entry = store
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("entrada não encontrada: {id}"))?;
+            // Seleção mista continua pelo caminho de arrasto genérico.
+            if !entry.has_image {
+                return Ok(false);
+            }
+            let bytes = store
+                .image_bytes(&id)
+                .ok_or_else(|| format!("imagem não encontrada: {id}"))?;
+            entries.push((id, entry, bytes));
+        }
+        if entries.len() < 2 {
+            return Ok(false);
+        }
+        (entries, store.dir.clone())
+    };
+
+    let items = tauri::async_runtime::spawn_blocking(move || {
+        let folder = dir.join("drag");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let mut items = Vec::with_capacity(entries.len());
+        for (id, entry, bytes) in entries {
+            let path = folder.join(nome_materializado(&entry, &id));
+            if !path.is_file() {
+                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            }
+            if !path.is_file() {
+                return Err(format!("arquivo temporário da imagem não foi criado: {id}"));
+            }
+            items.push((bytes, path.to_string_lossy().into_owned()));
+        }
+        Ok::<_, String>(items)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let refs: Vec<(&[u8], &str)> = items
+            .iter()
+            .map(|(bytes, path)| (bytes.as_slice(), path.as_str()))
+            .collect();
+        let result = win32::drag_images(&refs);
+        let delivered = match result {
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Accepted) => {
+                crate::log(&format!(
+                    "drag OLE images: destino aceitou lote com {} imagens",
+                    items.len()
+                ));
+                Ok(true)
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Cancelled) => {
+                crate::log("drag OLE images: cancelado; fallback ignorado");
+                Ok(true)
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::DroppedWithoutEffect) => {
+                let target = win32::drop_target_at_cursor();
+                if target == 0 {
+                    crate::log(
+                        "drag OLE images: sem efeito e sem janela externa; fallback ignorado",
+                    );
+                    Err("nenhuma janela de destino encontrada para o fallback".to_string())
+                } else {
+                    crate::log(&format!(
+                        "drag OLE images: fallback sequencial para hwnd={target}, count={}",
+                        items.len()
+                    ));
+                    let _paste_guard = lock_paste();
+                    let count = items.len();
+                    let mut outcome = Ok(true);
+                    for (index, (bytes, _)) in items.iter().enumerate() {
+                        // Use exatamente o mesmo formato e caminho de clipboard
+                        // do fallback já validado para uma única imagem. Não
+                        // passe por copy_entry_inner: ele atualiza histórico e
+                        // metadados e não é necessário para publicar os pixels.
+                        if let Err(error) = clipimg::write_image_bytes(bytes) {
+                            outcome = Err(format!(
+                                "publicar imagem {} no clipboard: {error}",
+                                index + 1
+                            ));
+                            break;
+                        }
+                        // Dá tempo ao destino para consumir o item anterior antes
+                        // de substituir o clipboard, como no comando paste_many.
+                        if !paste_with_retry(target) {
+                            outcome = Err(format!(
+                                "não foi possível colar a imagem {} de {count}",
+                                index + 1
+                            ));
+                            break;
+                        }
+                        if index + 1 < count {
+                            std::thread::sleep(Duration::from_millis(350));
+                        }
+                    }
+                    if outcome.is_ok() {
+                        crate::log(&format!(
+                            "drag image fallback: {count} imagens coladas em sequência"
+                        ));
+                    }
+                    outcome
+                }
+            }
+            Err(error) => {
+                crate::log(&format!("drag OLE images: failed: {error}"));
+                Err(error)
+            }
+        };
+        let _ = tx.send(delivered);
+    })
+    .map_err(|e| format!("schedule native multi-image drag: {e}"))?;
+    rx.recv()
+        .map_err(|e| format!("native multi-image drag thread ended: {e}"))?
+}
+
 /// O frontend avisa quando o arrasto terminou — enquanto durar, a janela não
 /// pode se esconder (o foco vai para o Explorer e o app se fecharia no meio).
 #[tauri::command]
@@ -1575,12 +1787,11 @@ fn gerar_thumb(app: &AppHandle, id: &str) {
     let path = {
         let store = lock_store(&st.store);
         let Some(e) = store.get(id) else { return };
-        if e.has_thumb
-            || !matches!(
-                e.kind.as_str(),
-                "file" | "files" | "pdf" | "video" | "audio"
-            )
-        {
+        // Qualquer entrada originada de arquivo pode usar o provedor do Shell:
+        // ele cobre PDFs, Office, compactados, formatos de imagem/mídia e
+        // extensões futuras instaladas no Windows. Não mantenha uma lista
+        // fechada de `kind`, que deixa formatos como `archive` sem miniatura.
+        if e.has_thumb || e.has_image {
             return;
         }
         let Some(p) = e.paths.first().cloned() else {
@@ -5028,6 +5239,8 @@ pub fn run() {
         drag_files_many,
             drag_start,
             drag_text,
+            drag_image,
+            drag_images,
             drag_end,
             search_entries,
             heartbeat,

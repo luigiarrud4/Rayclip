@@ -1753,6 +1753,50 @@ pub fn foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow() as isize }
 }
 
+/// Janela raiz sob o cursor no instante em que o OLE termina o drop.
+/// Retorna zero quando não há alvo válido ou quando o cursor ficou sobre o Rayclip.
+pub fn drop_target_at_cursor() -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    unsafe {
+        let mut point: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut point) == 0 {
+            rayclip_drag_text_ole::drag_diagnostic("fallback target: GetCursorPos failed");
+            return 0;
+        }
+        let hit = WindowFromPoint(point);
+        if hit.is_null() {
+            rayclip_drag_text_ole::drag_diagnostic(&format!(
+                "fallback target: WindowFromPoint null point=({}, {}) foreground={:?}",
+                point.x,
+                point.y,
+                GetForegroundWindow()
+            ));
+            return 0;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let target = if root.is_null() { hit } else { root };
+        if IsWindow(target) == 0 {
+            return 0;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(target, &mut pid);
+        rayclip_drag_text_ole::drag_diagnostic(&format!(
+            "fallback target: point=({}, {}) hit={:?} root={:?} pid={} foreground={:?} self_or_child={}",
+            point.x,
+            point.y,
+            hit,
+            target,
+            pid,
+            GetForegroundWindow(),
+            pid != 0 && is_self_or_child(pid)
+        ));
+        if pid == 0 || is_self_or_child(pid) {
+            return 0;
+        }
+        target as isize
+    }
+}
+
 /// A janela ainda existe e está visível?
 pub fn is_window_visible(h: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
@@ -1856,4 +1900,21 @@ unsafe extern "system" fn clip_proc(
 #[cfg(windows)]
 pub fn drag_text(text: &str) -> Result<bool, String> {
     rayclip_drag_text_ole::drag_text(text)
+}
+
+/// Arrasto de imagem nativo com CF_DIB/CF_DIBV5/PNG para editores gráficos.
+#[cfg(windows)]
+pub fn drag_image(
+    bytes: &[u8],
+    file_path: &str,
+) -> Result<rayclip_drag_text_ole::DragImageOutcome, String> {
+    rayclip_drag_text_ole::drag_image(bytes, file_path)
+}
+
+/// Arrasto OLE de uma seleção de imagens, com CF_HDROP contendo todos os itens.
+#[cfg(windows)]
+pub fn drag_images(
+    items: &[(&[u8], &str)],
+) -> Result<rayclip_drag_text_ole::DragImageOutcome, String> {
+    rayclip_drag_text_ole::drag_images(items)
 }

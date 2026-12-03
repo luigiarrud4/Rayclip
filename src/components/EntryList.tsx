@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import * as api from "../api";
 import type { Entry } from "../lib/types";
@@ -150,8 +150,38 @@ function arquivoProvavel(entry: Entry): boolean {
  * caminho. Nada é copiado para a memória do app, então um `.exe` de 25 MB (ou
  * 120 MB) chega inteiro.
  */
-async function arrastarArquivo(id: string, ids: string[] = [id]) {
+async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false) {
   if (_arrastando) return;
+  // Uma seleção só de imagens usa um único OLE com CF_HDROP multipath. Se a
+  // seleção for mista, o backend devolve false e seguimos pelo arrasto normal.
+  if (isImage && ids.length > 1) {
+    _arrastando = true;
+    try {
+      await api.dragStart();
+      if (await api.dragImages(ids)) return;
+    } catch (e) {
+      console.warn("arrasto de múltiplas imagens falhou:", e);
+      return;
+    } finally {
+      _arrastando = false;
+      void api.dragEnd();
+    }
+  }
+  // Editores como Paint recebem pixels por CF_DIB/PNG; CF_HDROP só informa
+  // que existe um arquivo e não representa uma imagem para o canvas.
+  if (isImage && ids.length === 1) {
+    _arrastando = true;
+    try {
+      await api.dragStart();
+      await api.dragImage(id);
+    } catch (e) {
+      console.warn("arrasto de imagem OLE falhou:", e);
+    } finally {
+      _arrastando = false;
+      void api.dragEnd();
+    }
+    return;
+  }
   // Gesto rápido: o caminho pode não ter vindo no hover. Buscar aqui mesmo
   // (é só `is_file`, sem ler byte nenhum).
   let caminhos = ids.length === 1 ? obterCaminhos(id) : undefined;
@@ -262,18 +292,18 @@ function EntryRow({
 }: {
   entry: Entry;
   /** IDs a arrastar: seleção atual se esta linha fizer parte dela. */
-  dragIds: string[];
+  dragIds?: string[];
   selected: boolean;
   /** 1-based quando faz parte de uma seleção múltipla. */
   order?: number;
   ocrHit?: boolean;
   /** `true` enquanto o título desta linha está sendo editado. */
   renaming?: boolean;
-  onRename?: (title: string, cancel?: boolean) => void;
-  onHover: () => void;
-  onClick: (mods: { ctrl: boolean; shift: boolean }) => void;
-  onPaste: () => void;
-  onContextMenu: () => void;
+  onRename: (id: string, title: string, cancel?: boolean) => void;
+  onHover: (id: string) => void;
+  onClick: (id: string, mods: { ctrl: boolean; shift: boolean }) => void;
+  onPaste: (id: string) => void;
+  onContextMenu: (id: string) => void;
   t: T;
 }) {
   const color = entry.kind === "color" ? entry.text?.trim() ?? "" : "";
@@ -297,18 +327,11 @@ function EntryRow({
     []
   );
   const aoEntrar = () => {
-    onHover();
+    onHover(entry.id);
     if (espera.current !== null) window.clearTimeout(espera.current);
-    // Imagens vivem no banco cifrado e precisam ser materializadas em disco
-    // antes de o OLE iniciar. O atraso de 250 ms fazia o gesto rápido cair no
-    // caminho assíncrono: quando `startDrag` chegava ao Windows, o botão já
-    // podia ter sido solto e o Paint cancelava o recebimento. Comece esse
-    // preparo assim que a miniatura recebe hover; o arquivo é reutilizado pelo
-    // cache do backend nos próximos arrastos.
-    if (entry.hasImage) {
-      prefetchArrasto(entry.id, buscarPayload);
-      return;
-    }
+    // Imagens usam OLE com pixels (CF_DIB/PNG) e não precisam gerar um arquivo
+    // temporário para CF_HDROP. Para os outros tipos, adianta o caminho/payload.
+    if (entry.hasImage) return;
     espera.current = window.setTimeout(() => {
       espera.current = null;
       // Caminho primeiro: se existir, o arrasto nem precisa dos bytes.
@@ -365,7 +388,7 @@ function EntryRow({
       onMouseLeave={aoSair}
       onMouseDown={() => {
         arrastou.current = false;
-        prefetchArrasto(entry.id, buscarPayload);
+        if (!entry.hasImage) prefetchArrasto(entry.id, buscarPayload);
       }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
@@ -391,7 +414,7 @@ function EntryRow({
           return;
         }
         arrastou.current = true;
-        void arrastarArquivo(entry.id, dragIds);
+        void arrastarArquivo(entry.id, dragIds ?? [entry.id], entry.hasImage);
       }}
       onPointerUp={() => {
         pointerDown.current = false;
@@ -433,13 +456,13 @@ function EntryRow({
           arrastou.current = false;
           return;
         }
-        onClick({ ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
+        onClick(entry.id, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
       }}
-      onDoubleClick={onPaste}
+      onDoubleClick={() => onPaste(entry.id)}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        onContextMenu();
+        onContextMenu(entry.id);
       }}
     >
       <div className="glyph" data-tile={!src && !isColor}>
@@ -479,17 +502,17 @@ function EntryRow({
             if (e.key === "Enter") {
               e.preventDefault();
               renameDone.current = true;
-              onRename?.(e.currentTarget.value);
+              onRename(entry.id, e.currentTarget.value);
             } else if (e.key === "Escape") {
               e.preventDefault();
               renameDone.current = true;
-              onRename?.(e.currentTarget.value, true);
+              onRename(entry.id, e.currentTarget.value, true);
             }
           }}
           onBlur={(e) => {
             if (renameDone.current) return;
             renameDone.current = true;
-            onRename?.(e.currentTarget.value);
+            onRename(entry.id, e.currentTarget.value);
           }}
         />
       ) : (
@@ -513,6 +536,8 @@ function EntryRow({
     </div>
   );
 }
+
+const MemoEntryRow = memo(EntryRow);
 
 export function EntryList({
   buckets,
@@ -557,6 +582,21 @@ export function EntryList({
   onNearEndRef.current = onNearEnd;
   const [scrollTop, setScrollTop] = useState(0);
   const [viewH, setViewH] = useState(480);
+  const handleRename = useCallback(
+    (id: string, title: string, cancel?: boolean) => onRename(id, title, cancel),
+    [onRename]
+  );
+  const handleHover = useCallback((id: string) => onHover(id), [onHover]);
+  const handleSelect = useCallback(
+    (id: string, mods: { ctrl: boolean; shift: boolean }) => onSelect(id, mods),
+    [onSelect]
+  );
+  const handlePaste = useCallback((id: string) => onPaste(id), [onPaste]);
+  const handleContextMenu = useCallback((id: string) => onContextMenu(id), [onContextMenu]);
+  const selectionOrder = useMemo(
+    () => new Map(selection.map((id, index) => [id, index + 1])),
+    [selection]
+  );
 
   // Lista "achatada" com alturas fixas: permite renderizar só o que aparece.
   const items = useMemo(() => {
@@ -584,8 +624,14 @@ export function EntryList({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+    let scrollFrame = 0;
     const onScroll = () => {
-      setScrollTop(el.scrollTop);
+      if (!scrollFrame) {
+        scrollFrame = requestAnimationFrame(() => {
+          scrollFrame = 0;
+          setScrollTop(el.scrollTop);
+        });
+      }
       // Faltando 3 telas de rolagem para o fim: pede mais. O `loadMore` do App
       // ignora o pedido se não houver mais nada ou se já estiver carregando.
       if (
@@ -602,6 +648,7 @@ export function EntryList({
     ro.observe(el);
     return () => {
       el.removeEventListener("scroll", onScroll);
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
       ro.disconnect();
     };
   }, [hasEntries]);
@@ -665,22 +712,18 @@ export function EntryList({
         {visible.map((r) =>
           r.entry ? (
             <div className="vslot" style={{ top: r.top, height: r.h }} key={r.entry.id}>
-              <EntryRow
+              <MemoEntryRow
                 entry={r.entry}
-                dragIds={selection.includes(r.entry.id) ? selection : [r.entry.id]}
+                dragIds={selectionOrder.has(r.entry.id) ? selection : undefined}
                 selected={r.entry.id === selectedId}
-                order={
-                  selection.includes(r.entry.id)
-                    ? selection.indexOf(r.entry.id) + 1
-                    : undefined
-                }
+                order={selectionOrder.get(r.entry.id)}
                 ocrHit={isOcrHit?.(r.entry)}
                 renaming={r.entry.id === renamingId}
-                onRename={(title, cancel) => onRename(r.entry!.id, title, cancel)}
-                onHover={() => onHover(r.entry!.id)}
-                onClick={(mods) => onSelect(r.entry!.id, mods)}
-                onPaste={() => onPaste(r.entry!.id)}
-                onContextMenu={() => onContextMenu(r.entry!.id)}
+                onRename={handleRename}
+                onHover={handleHover}
+                onClick={handleSelect}
+                onPaste={handlePaste}
+                onContextMenu={handleContextMenu}
                 t={t}
               />
             </div>

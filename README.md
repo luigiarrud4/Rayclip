@@ -118,10 +118,12 @@ copiar o CSS reproduz o visual 1:1 com um binário ~10 MB).
   format"): imagens vão para o clipboard em **CF_DIB + CF_DIBV5 + CF_BITMAP +
   PNG** (só CF_BITMAP fazia vários apps colarem nada ou conteúdo antigo), e texto
   com formatação carrega o **HTML/RTF originais**; "Paste as Plain Text" descarta.
-- **Miniaturas reais de arquivos (PDF, vídeo, doc)**: geradas pelo mesmo
-  provedor do Explorer (`IShellItemImageFactory`), com cache em
-  `images/thumb-*.png`. Só o item **selecionado** gera miniatura — nunca o
-  histórico inteiro.
+- **Miniaturas reais de arquivos (imagens copiadas pelo Explorer, PDF, vídeo,
+  áudio, documentos e compactados)**: geradas pelo provedor do Windows Explorer
+  (`IShellItemImageFactory`), com cache no banco cifrado. A geração aceita
+  qualquer arquivo local com caminho válido, inclusive formatos futuros; o
+  Windows fornece a miniatura ou, quando não há handler, o ícone do tipo. Só o
+  item **selecionado** gera miniatura — nunca o histórico inteiro.
 - **Miniatura de vídeo em links**: YouTube (`youtu.be/<id>`, `watch?v=`,
   `/shorts/`, `/embed/`, `/live/`) usa `i.ytimg.com/vi/<id>/hqdefault.jpg` como
   capa quando a página não traz `og:image`.
@@ -398,16 +400,20 @@ Tudo o que vem do clipboard agora mora em **um banco SQLCipher**:
 `%APPDATA%\com.rayclip.app\clipboard
 ayclip.db`.
 
-- **Cifra**: SQLCipher 4 (AES-256-CBC + HMAC-SHA512, PBKDF2-HMAC-SHA512 com
+- **Cifra**: SQLCipher 4.21.0 (AES-256-CBC + HMAC-SHA512, PBKDF2-HMAC-SHA512 com
   256 000 iterações) compilado **do fonte** junto com o app — com o provider
   **libtomcrypt** (`sqlcipher-src` + `cc` no `build.rs`), então o build não
-  precisa de OpenSSL nem de Perl no Windows.
+  precisa de OpenSSL nem de Perl no Windows. `cipher_memory_security` fica
+  habilitado em cada conexão; o formato permanece SQLCipher 4, sem recriptografar
+  ou migrar o banco existente.
 - **Chave**: 32 bytes aleatórios (`BCryptGenRandom`) guardados em
   `rayclip.key` **selados com DPAPI** (`CryptProtectData`). Só o usuário do
   Windows que criou o arquivo abre a chave; copiar `rayclip.db` para outra
   conta/máquina não serve de nada. Se o DPAPI não abrir (outro perfil, backup
   restaurado), o app **não sobrescreve** a chave: o banco fica fechado em vez
-  de ser trocado.
+  de ser trocado. A chave em memória é limpa com `zeroize`; uma chave legada em
+  claro só é aceita depois que autentica o banco, e a re-proteção usa substituição
+  atômica para preservar o arquivo original se falhar.
 - **O que vai para o banco**: texto, HTML/RTF originais, OCR, metadados de
   link, e as **imagens e miniaturas como BLOB** (bytes PNG/GIF originais). Não
   sobrou nenhum arquivo de conteúdo em claro — o `store.json` e a pasta
@@ -1109,8 +1115,9 @@ foram corrigidas; a quinta é uma decisão, e ficou registrada como tal.
   Security**. Melhor não guardar do que guardar mal.
 - **A chave nunca é gravada em claro.** Se o `CryptProtectData` (DPAPI) falhar,
   antes os 32 bytes crus iam para `rayclip.key`. Agora não se grava nada —
-  exceto uma chave **antiga** de build pré-0.1.26, que é aceita e
-  **re-protegida na hora** (ninguém perde o histórico).
+  exceto uma chave **antiga** de build pré-0.1.26, que só é aceita depois de
+  autenticar o banco existente e é **re-protegida atomicamente** (o original é
+  preservado se a validação ou gravação falhar).
 - **O OCR não toca mais o disco.** A imagem ia em claro para
   `%TEMP%
 ayclip-ocr-*.png`. Agora vai por `InMemoryRandomAccessStream` +
@@ -1519,14 +1526,24 @@ antes de iniciar o aplicativo e separa os dois fluxos:
 - `RAYCLIP_MODE=agent` (padrão de `npm run app:agent`): inicia o modo de
   desenvolvimento com Vite em `localhost:1420`, hot reload e ferramentas de debug.
 
+O instalador NSIS é gerado para **Windows x64**. Ele inclui o bootstrapper oficial
+do Microsoft Edge WebView2 e instala o Runtime silenciosamente quando necessário;
+nesse caso, o computador de destino precisa de internet para baixar o Runtime.
+O aplicativo instalado não depende de Node.js, Vite, da pasta do projeto ou dos
+caminhos do computador que gerou o instalador. A instalação por máquina solicita
+permissão de administrador. Miniaturas usam os handlers/codec disponíveis no
+Windows de destino; quando um formato não tem provedor de miniatura, o app usa o
+ícone do arquivo. OCR pode depender do pacote de idioma do Windows.
+
 Assim, a pessoa que só quer usar o Rayclip executa `npm start`; a IA/desenvolvedor
 usa `npm run app:agent`. Não abra `src-tauri/target/debug/rayclip.exe` diretamente:
 ele continua dependendo do Vite e agora avisa quando o servidor está ausente.
 
 ### Limitações
 
-- Imagens são lidas via `CF_BITMAP`; alguns apps expõem apenas `CF_DIB`/PNG
-  (fallback razoável: aparece como sem prévia ou texto).
+- Imagens são lidas por formatos de clipboard compatíveis (`CF_DIBV5`, `CF_DIB`,
+  `CF_BITMAP` e PNG registrado); produtores que publicam somente DIB também são
+  tratados pela conversão validada de bitmap.
 - OCR depende dos pacotes de idioma instalados no Windows (usa os do perfil do
   usuário); imagens acima de 2400 px são reduzidas antes de reconhecer.
 - "Paste as Plain Text" usa o conteúdo de texto quando disponível.

@@ -44,6 +44,7 @@ import { makeT, type Lang } from "./lib/i18n";
  * recebe só isso em vez das 1,8 MB de todo o histórico.
  */
 const PAGE = 200;
+const NOOP = () => {};
 
 /** Janelas de tempo do "Delete Recent Entries…" (mesmas do Raycast). */
 const RECENT_MINUTES = [5, 15, 30, 60, 1440];
@@ -407,7 +408,9 @@ export default function App() {
   useEffect(() => {
     const sel = entries.find((e) => e.id === selectedId);
     if (!sel || sel.hasThumb) return;
-    if (!["file", "files", "pdf", "video", "audio"].includes(sel.kind)) return;
+    // Imagens copiadas pelo Explorer chegam como caminhos (CF_HDROP), sem
+    // bytes de imagem no banco. Gere a miniatura do arquivo selecionado.
+    if (!["file", "files", "pdf", "video", "audio", "image", "archive"].includes(sel.kind)) return;
     void api.thumbEntry(sel.id).catch(() => {});
   }, [selectedId, entries]);
 
@@ -1495,6 +1498,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [move, paste, selected, query, panelOpen, copy, flash, settingsOpen, cfg, selection, pasteSelection, saveManyOpen, renamingId, startRename, report, remove, t, editing, confirmRecent, startEdit, pinMany, pinOne]);
 
+  const pasteFromEntry = useCallback(
+    (id: string) =>
+      selection.length > 1 && selection.includes(id) ? void pasteSelection() : void paste(id),
+    [selection, pasteSelection, paste]
+  );
+
   return (
     <div
       className="window"
@@ -1547,17 +1556,9 @@ export default function App() {
             selection={selection}
             onSelect={selectWithMods}
             // "Preview on hover" desligado = só clique/↑↓ movem a seleção.
-            onHover={cfg?.hoverPreview === false || selection.length > 0 ? () => {} : setSelectedId}
-            onActivate={(id) =>
-              selection.length > 1 && selection.includes(id)
-                ? void pasteSelection()
-                : void paste(id)
-            }
-            onPaste={(id) =>
-              selection.length > 1 && selection.includes(id)
-                ? void pasteSelection()
-                : void paste(id)
-            }
+            onHover={cfg?.hoverPreview === false || selection.length > 0 ? NOOP : setSelectedId}
+            onActivate={pasteFromEntry}
+            onPaste={pasteFromEntry}
             hasEntries={visible.length > 0}
             totalEntries={total}
             query={query}
@@ -1565,7 +1566,7 @@ export default function App() {
             onNearEnd={loadMore}
             onContextMenu={openActionsFor}
             renamingId={renamingId}
-            onRename={(id, title, cancel) => void commitRename(id, title, cancel)}
+            onRename={commitRename}
             t={t}
           />
         </div>

@@ -528,7 +528,8 @@ fn file_kind(path: &str) -> &'static str {
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "avif" => "image",
+        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "dib" | "svg"
+        | "heic" | "heif" | "avif" | "tif" | "tiff" | "ico" | "wdp" | "jxr" => "image",
         "pdf" => "pdf",
         "mp4" | "mov" | "mkv" | "avi" | "webm" => "video",
         "mp3" | "wav" | "flac" | "aac" | "m4a" => "audio",
@@ -774,6 +775,20 @@ mod testes {
         assert!(monta_gif(raw, String::new(), vec![], None, None, 0).is_none());
         assert!(dimensoes_de_imagem_validas(3840, 2160));
         assert!(!dimensoes_de_imagem_validas(65_535, 65_535));
+    }
+
+    #[test]
+    fn classifica_formatos_comuns_de_imagem_e_arquivo() {
+        for ext in ["png", "jpg", "jfif", "tiff", "heic", "avif", "ico"] {
+            assert_eq!(file_kind(&format!("foto.{ext}")), "image", "{ext}");
+        }
+        for ext in ["zip", "rar", "7z", "tar", "gz"] {
+            assert_eq!(file_kind(&format!("backup.{ext}")), "archive", "{ext}");
+        }
+        assert_eq!(file_kind("documento.pdf"), "pdf");
+        assert_eq!(file_kind("video.mkv"), "video");
+        assert_eq!(file_kind("audio.flac"), "audio");
+        assert_eq!(file_kind("formato-futuro.xyz"), "file");
     }
 
     #[test]

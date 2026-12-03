@@ -195,12 +195,22 @@ rg -n '#\[tauri::command\]' src-tauri/src/lib.rs
 
 ## 7. Limitações e validações ainda não realizadas
 
+> **Atualização em 02/12/2026:** os itens históricos abaixo devem ser lidos junto da seção 13. O usuário confirmou que arrastar uma imagem para o Paint e a colagem sequencial de múltiplas imagens funcionam. Portanto, essa validação não está mais pendente.
+
 - Foi comprovado manualmente que arrastar o texto citado para o Bloco de Notas entrega o texto literal, incluindo aspas, pela nova rota OLE (detalhes na seção 11). Ainda não foi comprovado que arrastar imagem para Paint, vários arquivos para Explorer e texto/link para Discord funcionam em todas as versões/destinos. Os testes automatizados e a leitura do caminho de código não substituem esses testes.
 - Não foi exercitada manualmente uma captura DIB originada de cada aplicativo gráfico/Office/browser. A conversão possui teste unitário sintético.
 - A build Release foi compilada e passou no smoke test básico de processo/janela descrito acima, mas isso não prova que tray, hotkeys, OCR, clipboard e atualização funcionam em uma sessão real.
 - O teste de instalação/atualização de ponta a ponta com download real, antivírus e rollback não foi executado.
 - O plugin de drag upstream possui código COM fora deste repositório; se uma falha for reproduzida, registrar versão, destino, sequência e logs antes de considerar fork/patch/upgrade.
 - A contagem 99/99 corresponde à execução reportada nesta rodada; qualquer alteração posterior exige nova validação apropriada.
+
+### Estado atualizado em 02/12/2026
+
+- **Paint — aprovado manualmente:** imagem individual arrastada para o Paint e seleção múltipla com colagens sequenciais foram confirmadas pelo usuário após a build Release. Ver seção 13 para o mecanismo e os cuidados de regressão.
+- **Automação atual — aprovada:** `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`; `cargo test --manifest-path src-tauri/Cargo.toml --release --lib` (**103/103**); `cargo test --manifest-path src-tauri/Cargo.toml --release -p rayclip-drag-text-ole` (**3/3**); `cargo check --manifest-path src-tauri/Cargo.toml --release`; `npm run build` (TypeScript + Vite); `git diff --check`.
+- **Ainda depende de teste manual externo:** arrasto de arquivos comuns e múltiplos arquivos para o Explorer; texto/link para Discord; captura de imagens originadas em diferentes aplicativos gráficos/Office/browser; comportamento real de tray, atalhos globais, OCR e atualizador em sessão Windows; instalação/atualização real com download, antivírus e rollback.
+- **Desempenho da UI:** a memoização/estabilização de callbacks e o scroll via `requestAnimationFrame` estão implementados. Falta comparar React Profiler/WebView2 com um histórico grande e exercitar manualmente teclado, seleção, renomeação, menus e paginação. Não há evidência atual de que P1/P2 sejam bugs; só avançar com base em medição.
+- **Contagem histórica:** 99/99 e 101/101 são resultados de rodadas anteriores; a rodada de 02/12 atingiu 103/103 no crate principal e 3/3 no crate OLE.
 
 ## 8. Correção adicional — colagem de texto com caracteres especiais (01/12/2026)
 
@@ -247,3 +257,37 @@ Ao corrigir um novo problema, acrescentar uma entrada com **data, sintoma, causa
 - **Evidência de diagnóstico correlata:** `%TEMP%\\rayclip.log` registrou `drag: texto iniciou chars=73 first_codepoint=Some(34) formats=["CF_UNICODETEXT"]`, seguido de `drag OLE text: solicitado chars=73 first_codepoint=Some(34)` e `drag OLE text: dropped CF_UNICODETEXT`. Isso confirma que o arrasto usou o formato Unicode nativo e que o OLE concluiu o drop; o log não contém o texto arrastado.
 - **Status:** correção do arrasto de texto com aspas **confirmada no Bloco de Notas** por teste manual do usuário e log compatível. A validação universal ainda não está concluída: regressões de imagem para Paint, múltiplos arquivos para Explorer e texto/link para Discord permanecem pendentes. Não generalizar o resultado do Bloco de Notas para todos os destinos sem esses testes.
 
+## 12. Arrasto de imagem para editores gráficos (01/12/2026)
+
+- **Sintoma relatado:** imagens do Rayclip eram aceitas ao colar por duplo clique/Ctrl+V, mas arrastar diretamente para o Paint não inseria a imagem.
+- **Causa técnica:** o caminho de imagens usava `tauri-plugin-drag`, que entrega arquivos por `CF_HDROP`. O Paint espera receber os pixels por formatos de imagem no `IDataObject` OLE; um caminho de arquivo não é um bitmap arrastado para o canvas.
+- **Correção implementada:** imagens individuais agora usam o OLE nativo isolado em `src-tauri/drag-text-ole`, publicando `CF_DIB`, `CF_DIBV5` e o formato registrado `PNG`. Arquivos comuns e seleções múltiplas continuam no fluxo de `CF_HDROP`; o arrasto textual `CF_UNICODETEXT` permanece separado.
+- **Arquivos alterados:** `src-tauri/drag-text-ole/Cargo.toml`, `src-tauri/drag-text-ole/src/lib.rs`, `src-tauri/src/win32.rs`, `src-tauri/src/lib.rs`, `src/api.ts` e `src/components/EntryList.tsx`.
+- **Validação automatizada:** `npm run build`, `cargo fmt --check`, `cargo check`, `cargo test --lib` (**101/101**) e `git diff --check` aprovados. A build Release Windows foi gerada isoladamente em `%TEMP%\\rayclip-paint-drag-20261201-target`.
+- **Instalação local:** Release final instalada em `src-tauri/target/release/rayclip.exe`, com backup da versão anterior `rayclip.exe.pre-paint-drag-no-temp-20261201.bak`. SHA-256: `499F26A2FC3051051719E7A7B6ACA5EB22D1544CAFB1D25048765FD8A60F4CB3`. Rayclip reiniciado e responsivo (PID `5244`). A primeira build intermediária foi substituída após retirar a materialização de imagens no hover.
+- **Próximo teste manual:** arrastar uma imagem do Rayclip diretamente para a área de desenho do Paint; repetir com PNG/JPEG e GIF (primeiro quadro). Confirmar também que arquivo comum continua indo ao Explorer, múltiplos arquivos continuam juntos e texto com aspas continua chegando ao Bloco de Notas.
+
+
+## 13. Recuperação do arrasto de imagens no Paint e colagem múltipla (02/12/2026)
+
+- **Resultado manual confirmado pelo usuário:** após a última compilação Release e reinicialização do Rayclip, arrastar uma imagem para o Paint voltou a funcionar; o usuário também confirmou que as múltiplas colagens funcionaram. Esta é a validação prática do fluxo, não apenas uma inferência a partir do build.
+- **Comportamento OLE observado:** o Paint encerra o `DoDragDrop` com `DRAGDROP_S_DROP` (`hr=0x00040100`), porém `effect=0`. Isso significa que o gesto terminou, mas o destino não confirmou um efeito OLE. Não tratar esse caso como cancelamento: ele deve acionar o fallback. `DRAGDROP_S_CANCEL` continua sem fallback.
+- **Fallback de imagem única que funcionou:** ao receber `DroppedWithoutEffect`, obter a janela externa sob o cursor com `win32::drop_target_at_cursor()`; publicar os bytes originais usando `clipimg::write_image_bytes` (CF_DIB, CF_DIBV5 e PNG); em seguida chamar diretamente `win32::paste_into(target)`. Esse helper ativa/confirma a janela alvo e envia Ctrl+V. O caminho validado não usa `paste_with_retry` nem `lock_paste`.
+- **Evidência do teste:** `%TEMP%\\rayclip-drag.log` registrou `DoDragDrop ... effect=0`, acionamento do fallback, coordenadas e HWND encontrados, PID externo `7160`, janela em primeiro plano após a ativação igual ao HWND alvo e `sent=true`. O diagnóstico grava apenas metadados do arrasto/janela; não grava bytes da imagem. O logger geral `%TEMP%\\rayclip.log` pode estar desativado no Release quando `RAYCLIP_LOG` não está definido, portanto não usá-lo como única fonte de diagnóstico.
+- **Múltiplas imagens:** a seleção múltipla de imagens segue pelo comando `drag_images`, com um único OLE que oferece os caminhos `CF_HDROP` e os formatos de pixels para cada item. Se o destino terminar sem efeito, o backend publica cada imagem no clipboard e executa a colagem sequencial no mesmo HWND, aguardando 350 ms entre itens. O usuário confirmou que esse fluxo também funcionou. Não substituir esse comportamento por uma única publicação de clipboard para todo o lote: cada imagem precisa ser consumida antes da próxima substituir o clipboard.
+- **Separação dos caminhos no frontend:** `EntryList.tsx` encaminha uma imagem individual para `dragImage`, uma seleção de várias imagens para `dragImages`, e os demais itens para o arrasto de arquivos (`CF_HDROP`). Preservar essa separação; o caminho de arquivos não substitui o caminho de pixels exigido pelo canvas do Paint.
+- **Diagnóstico permanente:** `rayclip_drag_text_ole::drag_diagnostic` grava em `%TEMP%\\rayclip-drag.log` mesmo no Release. Os eventos adicionados registram dispatch do fallback, HWND sob o cursor, janela raiz, PID, foreground e resultado do envio de Ctrl+V. Manter o log sem conteúdo/bytes das imagens.
+- **Regra de manutenção para evitar regressão:** não adicionar lock/retry ao fallback de imagem única sem reproduzir e validar no Paint. Não alterar duplo clique, Enter ou os comandos de colagem existentes ao corrigir drag-and-drop. Não considerar `effect=0` equivalente a cancelamento. Após mudanças, validar no mínimo uma imagem e seleção múltipla no Paint; build/testes automatizados não substituem o teste manual.
+- **Validação automatizada desta recuperação:** `cargo fmt --all`, `cargo check --release -p rayclip`, `cargo test --release -p rayclip-drag-text-ole` (3/3), `git diff --check` e `npm run app:build` aprovados. A primeira tentativa de build completo encontrou o executável em uso (acesso negado); após encerrar o processo antigo, a compilação Release e o instalador NSIS foram gerados com sucesso. O Rayclip foi reiniciado pela tarefa `RayclipElevated`.
+
+## 14. Auditoria e empacotamento final (02/12/2026)
+
+- **Árvore preservada:** a auditoria começou com alterações locais em 15 arquivos e o plano de desempenho novo. Nenhuma alteração foi descartada, nenhum reset/clean foi executado e a instância que já estava em execução (PID `19952`) não foi encerrada nem substituída.
+- **Formatação e integridade do diff:** `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` e `git diff --check` aprovados após as atualizações documentais.
+- **Rust Release:** `cargo test --manifest-path src-tauri/Cargo.toml --release --lib` — **103/103**; `cargo test --manifest-path src-tauri/Cargo.toml --release -p rayclip-drag-text-ole` — **3/3**; `cargo check --manifest-path src-tauri/Cargo.toml --release` — aprovado.
+- **Frontend:** `npm run build` — TypeScript e Vite aprovados (45 módulos transformados).
+- **Executável Release isolado:** build Tauri `--no-bundle` e build Tauri com bundle concluídas em `%TEMP%\rayclip-final-audit-20261202`, sem sobrescrever o executável em uso. `rayclip.exe`: 12.347.904 bytes, PE x64 (`MZ`, máquina `0x8664`), SHA-256 `08535D9DF00AECAC20889D6FFA24979BBD5F362AC6DA0D4DEDBDD582C72CAF2C`. Sidecar `rayclip.exe.sha256` criado.
+- **Instalador NSIS:** `%TEMP%\rayclip-final-audit-20261202\release\bundle\nsis\Rayclip_0.1.73_x64-setup.exe`, 4.069.461 bytes, SHA-256 `C479BA067595D1DC54A1E9DB5FC4A5C61068BBED702766076F3F5E7E093F6259`.
+- **Avisos de build:** Tauri emitiu o aviso conhecido de que o identificador `com.rayclip.app` termina em `.app` (observação voltada ao empacotamento macOS; o alvo gerado é Windows x64). O linker também emitiu mensagem informativa ao criar a import library da DLL; a compilação terminou com sucesso.
+- **Teste Node legado:** a execução direta `node --test tests/format.test.mjs` falhou antes de executar os casos porque Node 26 não resolve o import TypeScript sem extensão `./i18n` vindo de `format.ts`. O projeto não define script/loader para essa suíte; não foi alterada a configuração de testes como parte desta auditoria. O build oficial TypeScript/Vite passou.
+- **Fora do alcance automatizado nesta sessão:** não foi instalado o NSIS nem substituído/reiniciado o processo atual; isso evita alterar a instalação ativa e tarefas/registro do usuário. O teste manual de Paint já foi confirmado; Explorer, Discord, perfis de desempenho WebView2 e o ciclo E2E de atualização continuam como validações externas.

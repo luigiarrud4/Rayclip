@@ -141,6 +141,9 @@ export const dragStart = (diagnostic?: {
 }) => invoke<void>("drag_start", diagnostic ?? {});
 /** Arrasto textual nativo do Windows (`IDataObject` + `CF_UNICODETEXT`). */
 export const dragText = (text: string) => invoke<void>("drag_text", { text });
+/** Arrasto de imagem nativo do Windows (`IDataObject` + CF_DIB/PNG). */
+export const dragImage = (id: string) => invoke<void>("drag_image", { id });
+export const dragImages = (ids: string[]) => invoke<boolean>("drag_images", { ids });
 export const dragEnd = () => invoke<void>("drag_end");
 /**
  * Caminhos no disco para o arrasto do **sistema** (`CF_HDROP` via OLE).
