@@ -14,6 +14,8 @@ again whenever you need it.
 
 ![Rayclip em funcionamento — histórico da área de transferência, prévia e ações](docs/rayclip-screenshot.png)
 
+![Rayclip sem itens no histórico — tela inicial](docs/rayclip-screenshot-2.png)
+
 > **Documentação completa:** [`DOCUMENTACAO.md`](DOCUMENTACAO.md) — arquitetura,
 > módulos, modelo de dados, segurança, funcionalidades e o registro de **como
 > cada problema difícil foi diagnosticado e resolvido** (com as medições).
