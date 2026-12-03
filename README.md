@@ -1,8 +1,18 @@
 # Rayclip — engenharia reversa do Raycast (Clipboard History)
 
-Recriação do **Clipboard History** do Raycast para Windows, com visual copiado do
-original (tokens de design extraídos do bundle do próprio Raycast) e funcionalidade
-nativa real de clipboard.
+### Português (Brasil)
+
+O **Rayclip** é um gerenciador de histórico da área de transferência para Windows.
+Ele salva textos, links, imagens e arquivos copiados, permitindo pesquisar,
+organizar e colar qualquer item novamente com facilidade.
+
+### English
+
+**Rayclip** is a clipboard history manager for Windows. It saves copied text,
+links, images, and files, so you can easily search, organize, and paste any item
+again whenever you need it.
+
+![Rayclip em funcionamento — histórico da área de transferência, prévia e ações](docs/rayclip-screenshot.png)
 
 > **Documentação completa:** [`DOCUMENTACAO.md`](DOCUMENTACAO.md) — arquitetura,
 > módulos, modelo de dados, segurança, funcionalidades e o registro de **como
@@ -256,7 +266,7 @@ então o painel sempre mostra a combinação real:
 
 | Ação | Padrão |
 | --- | --- |
-| Abrir histórico | `Alt+Space` / `Ctrl+Shift+V` |
+| Abrir histórico | `Win+V` / `Alt+Space` |
 | Colar | `Enter` (Shift+Enter = texto puro) |
 | Colar e manter aberto | `Ctrl+Enter` |
 | Painel de ações | `Ctrl+K` |
@@ -271,9 +281,10 @@ Gravar um atalho: clique no botão do atalho (ele fica azul, "Press keys…") e
 pressione a combinação. É exigido ao menos um modificador; durante a gravação o
 resto da interface ignora o teclado (`body[data-recording]`).
 
-**Como o Rayclip toma o Win+V do Windows.** O Explorer captura `Win+<letra>` a
-partir da lista `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`
-→ `DisabledHotkeys`. Ativar "Take over Win+V" acrescenta/remove a letra `V`
+**Como o Rayclip assume o Win+V.** Por padrão, o Rayclip registra `Super+V`
+(`Win+V`) como atalho global e desativa a captura do painel nativo do Explorer
+pela lista `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced`
+→ `DisabledHotkeys`. Ativar/desativar "Take over Win+V" acrescenta/remove a letra `V`
 sem mexer nas outras letras que já estejam lá, e a aba mostra o **estado real**
 do registro (`Win+V disabled` / `Win+V active in Windows`). A mudança só vale
 depois que o Explorer reinicia — por isso existe o botão **Restart Explorer**
