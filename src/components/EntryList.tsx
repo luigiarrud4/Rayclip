@@ -577,6 +577,21 @@ export function EntryList({
   onRename: (id: string, title: string, cancel?: boolean) => void;
   t: T;
 }) {
+  // Pointer-up may happen outside the list. Clear the shared guard globally
+  // so an async payload cannot start an OLE drag after the button was released.
+  useEffect(() => {
+    const release = () => {
+      pointerDown.current = false;
+    };
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    window.addEventListener("blur", release);
+    return () => {
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+      window.removeEventListener("blur", release);
+    };
+  }, []);
   const scrollRef = useRef<HTMLDivElement>(null);
   const onNearEndRef = useRef(onNearEnd);
   onNearEndRef.current = onNearEnd;

@@ -137,7 +137,7 @@ fn replace_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, path)
+        crate::update::replace_path_atomic(&temp, path).map_err(io::Error::other)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);

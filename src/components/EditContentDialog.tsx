@@ -14,15 +14,21 @@ export function EditContentDialog({
   title,
   initial,
   loading,
+  loadError,
+  saving,
   t,
   onCancel,
+  onRetry,
   onSave,
 }: {
   title: string;
   initial: string;
   loading?: boolean;
+  loadError?: boolean;
+  saving?: boolean;
   t: T;
   onCancel: () => void;
+  onRetry: () => void;
   onSave: (text: string) => void;
 }) {
   const [text, setText] = useState(initial);
@@ -41,12 +47,13 @@ export function EditContentDialog({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (saving) return;
         e.preventDefault();
         e.stopImmediatePropagation();
         onCancel();
         return;
       }
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !loading && !loadError && !saving) {
         e.preventDefault();
         e.stopImmediatePropagation();
         onSave(text);
@@ -54,14 +61,14 @@ export function EditContentDialog({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [onCancel, onSave, text]);
+  }, [onCancel, onSave, text, loading, loadError, saving]);
 
   const changed = text !== initial;
 
   return (
     <div
       className="modal-backdrop"
-      onMouseDown={(e) => e.target === e.currentTarget && onCancel()}
+      onMouseDown={(e) => !saving && e.target === e.currentTarget && onCancel()}
     >
       <div className="confirm editor" role="dialog" aria-label={t("Edit Content")}>
         <div className="confirm-head">
@@ -73,11 +80,17 @@ export function EditContentDialog({
         <div className="confirm-msg">{title}</div>
         {loading ? (
           <div className="editor-loading">{t("Loading…")}</div>
+        ) : loadError ? (
+          <div className="editor-loading">
+            <div>{t("Could not load the full content. Your original entry is safe.")}</div>
+            <button type="button" className="btn" onClick={onRetry}>{t("Retry")}</button>
+          </div>
         ) : (
           <textarea
             ref={areaRef}
             className="editor-area"
             value={text}
+            disabled={saving}
             spellCheck={false}
             placeholder={t("Add content…")}
             onChange={(e) => setText(e.target.value)}
@@ -87,16 +100,16 @@ export function EditContentDialog({
           <span className="confirm-hint">
             {t("Esc to cancel · Ctrl+Enter to save")}
           </span>
-          <button type="button" className="btn" onClick={onCancel}>
+          <button type="button" className="btn" disabled={saving} onClick={onCancel}>
             {t("Cancel")}
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={loading || !changed}
+            disabled={loading || loadError || saving || !changed}
             onClick={() => onSave(text)}
           >
-            {t("Save")}
+            {saving ? t("Saving…") : t("Save")}
           </button>
         </div>
       </div>

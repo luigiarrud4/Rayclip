@@ -23,7 +23,15 @@ export function SiteIcon({ entry }: { entry: Entry }) {
   const bruto = entry.link?.icon || entry.text || "";
   const mHost = bruto.match(/\/fav\/([^/?#]+)/);
   const host = mHost
-    ? decodeURIComponent(mHost[1])
+    ? (() => {
+        // Imported/corrupt metadata may contain malformed percent escapes.
+        // Never let decodeURIComponent throw during React rendering.
+        try {
+          return decodeURIComponent(mHost[1]).replace(/[^a-zA-Z0-9.-]/g, "");
+        } catch {
+          return mHost[1].replace(/[^a-zA-Z0-9.-]/g, "");
+        }
+      })()
     : bruto.replace(/^https?:\/\//, "").split(/[/?#]/)[0].replace(/^www\./, "");
   const url = entry.link?.icon ?? (host ? `http://rayclip.localhost/fav/${host}` : null);
   const [bad, setBad] = useState(false);

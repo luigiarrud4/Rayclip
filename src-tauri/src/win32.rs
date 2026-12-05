@@ -1814,11 +1814,12 @@ pub fn hwnd_is_transient(h: isize) -> bool {
 
 static CLIP_CB: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
-/// `WM_CLIPBOARDUPDATE`: o Windows avisa **no instante** em que o clipboard
-/// muda (mesma técnica do listener do Raycast). O polling de sequência só
-/// descobre a mudança até 320 ms depois — e, se duas cópias acontecem nesse
-/// intervalo, a primeira se perde de vez, porque a sequência já é a da segunda.
+/// `WM_CLIPBOARDUPDATE`: o Windows avisa quando o clipboard muda (sem polling).
 /// O callback roda na thread da janela de mensagens e deve apenas sinalizar.
+/// Importante: a mensagem não contém um snapshot do conteúdo. Se outro app
+/// substituir o clipboard antes de `capture_cycle` ler os bytes, o conteúdo
+/// anterior já não pode ser recuperado; não prometa captura de cada cópia em
+/// rajadas sem capturar o payload dentro desta janela de notificação.
 pub fn on_clipboard_change<F: Fn() + Send + Sync + 'static>(f: F) {
     let _ = CLIP_CB.set(Box::new(f));
     std::thread::spawn(|| unsafe {

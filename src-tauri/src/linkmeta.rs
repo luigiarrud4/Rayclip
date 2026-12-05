@@ -281,10 +281,12 @@ fn http_get(url: &str, max: usize) -> Option<(String, Vec<u8>)> {
     let ctype = resp.header("content-type").unwrap_or("").to_string();
     let mut buf: Vec<u8> = Vec::new();
     resp.into_reader()
-        .take(max as u64)
+        .take(max.saturating_add(1) as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.is_empty() {
+    // Reading max+1 distinguishes a complete response from a truncated one.
+    // A partial favicon must never enter the persistent cache as if valid.
+    if buf.is_empty() || buf.len() > max {
         return None;
     }
     Some((ctype, buf))
@@ -317,19 +319,10 @@ fn is_html(ctype: &str) -> bool {
     c.contains("text/html") || c.contains("application/xhtml")
 }
 
-/// "cdn.discordapp.com" -> "discordapp.com" (mantém sufixos compostos).
+/// "cdn.discordapp.com" -> "discordapp.com". Usa a Public Suffix List
+/// completa (incluindo sufixos privados como github.io), não uma lista manual.
 fn registrable(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() <= 2 {
-        return host.to_string();
-    }
-    const TWO: [&str; 12] = [
-        "co.uk", "com.br", "com.au", "co.jp", "co.kr", "com.mx", "com.ar", "com.tr", "co.in",
-        "com.cn", "com.pt", "co.za",
-    ];
-    let last = parts[parts.len() - 2..].join(".");
-    let take = if TWO.contains(&last.as_str()) { 3 } else { 2 };
-    parts[parts.len() - take..].join(".")
+    psl::domain_str(host).unwrap_or(host).to_string()
 }
 
 /// Arquivo de favicon por host: `media/fav/<host>` (conteúdo cru, sem extensão).
@@ -356,11 +349,18 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
         return None;
     }
     let file = fav_file(media, &host)?;
-    if std::fs::metadata(&file)
-        .map(|m| m.len() > 0)
-        .unwrap_or(false)
-    {
-        return Some(format!("http://rayclip.localhost/fav/{host}"));
+    if let Ok(meta) = std::fs::metadata(&file) {
+        // O cache pode ter vindo de uma versão antiga, importação ou gravação
+        // interrompida. Tamanho > 0 sozinho não prova que seja uma imagem.
+        let valido = meta.len() > 0
+            && meta.len() <= ICON_MAX as u64
+            && std::fs::read(&file)
+                .map(|bytes| favicon_cache_valido(&bytes))
+                .unwrap_or(false);
+        if valido {
+            return Some(format!("http://rayclip.localhost/fav/{host}"));
+        }
+        let _ = std::fs::remove_file(&file);
     }
     let root = registrable(&host);
     let mut candidates = vec![host.clone()];
@@ -443,18 +443,24 @@ pub fn cover_key(url: &str) -> Option<String> {
 /// Agente HTTP único: UA de navegador **e** os cabeçalhos que os sites usam
 /// para decidir se a requisição é de gente. Sem `Accept`/`Accept-Language`, a
 /// Pichau (Cloudflare) respondia 403 e o título nunca chegava.
-fn agent() -> ureq::Agent {
-    ureq::builder()
-        .user_agent(UA)
-        .timeout(std::time::Duration::from_secs(8))
-        // A validação DNS precisa acontecer no resolvedor usado pela conexão.
-        // Validar antes e deixar o cliente resolver novamente abre uma janela
-        // de DNS rebinding entre a checagem e o connect().
-        .resolver(resolve_public)
-        // Sem redirecionamento automatico: `pedir()` segue os saltos um a um,
-        // validando o destino de cada um (anti-SSRF).
-        .redirects(0)
-        .build()
+fn agent() -> &'static ureq::Agent {
+    // Reutiliza o mesmo pool de conexões entre favicon, HTML e capas. Criar um
+    // Agent por chamada descartava o keep-alive e abria novas conexões TLS para
+    // cada HEAD/GET, embora o ureq mantenha um pool compartilhado no Agent.
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::builder()
+            .user_agent(UA)
+            .timeout(std::time::Duration::from_secs(8))
+            // A validação DNS precisa acontecer no resolvedor usado pela conexão.
+            // Validar antes e deixar o cliente resolver novamente abre uma janela
+            // de DNS rebinding entre a checagem e o connect().
+            .resolver(resolve_public)
+            // Sem redirecionamento automatico: `pedir()` segue os saltos um a um,
+            // validando o destino de cada um (anti-SSRF).
+            .redirects(0)
+            .build()
+    })
 }
 
 /// Título de página de bloqueio/desafio (Cloudflare, WAF, manutenção) não é o
@@ -699,7 +705,7 @@ fn html_title(html: &str) -> Option<String> {
 
 fn find_icon(html: &str) -> Option<String> {
     let mut from = 0usize;
-    let mut best: Option<(u8, String)> = None;
+    let mut best: Option<((u8, u32), String)> = None;
     while let Some(i) = find_ci(&html[from..], "<link") {
         let s = from + i;
         // `<link>` sem '>' fecha o documento: para, nao abandona o que ja achou.
@@ -708,24 +714,44 @@ fn find_icon(html: &str) -> Option<String> {
             None => break,
         };
         let tag = &html[s..e];
-        let rel = attr_value(tag, "rel").unwrap_or_default().to_lowercase();
-        // apple-touch-icon costuma ser o arquivo maior/melhor; um
-        // rel="icon" generico pode apontar para um .ico de 16x16.
-        let rank = if rel.contains("apple-touch-icon") {
+        let rel = attr_value(tag, "rel")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        // `rel` é uma lista de tokens: substring match aceitava acidentalmente
+        // valores como "noticon" e "mask-icon". `shortcut icon` continua válido.
+        let tokens: Vec<&str> = rel.split_ascii_whitespace().collect();
+        let rank = if tokens.contains(&"apple-touch-icon") {
             3
-        } else if rel.contains("icon") {
+        } else if tokens.contains(&"icon") {
             2
         } else {
             0
         };
         if rank > 0 {
             if let Some(href) = attr_value(tag, "href") {
-                let melhor = match &best {
-                    Some(b) => rank > b.0,
-                    None => true,
-                };
+                // Dentro da mesma categoria, prefere o maior tamanho declarado.
+                // `any` (SVG escalável) recebe prioridade máxima nessa categoria.
+                let sizes = attr_value(tag, "sizes").unwrap_or_default();
+                let tamanho = sizes
+                    .split_ascii_whitespace()
+                    .map(|s| {
+                        if s.eq_ignore_ascii_case("any") {
+                            u32::MAX
+                        } else {
+                            s.split_once('x')
+                                .or_else(|| s.split_once('X'))
+                                .and_then(|(w, h)| {
+                                    Some(w.parse::<u32>().ok()?.min(h.parse().ok()?))
+                                })
+                                .unwrap_or(0)
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let score = (rank, tamanho);
+                let melhor = best.as_ref().map_or(true, |b| score > b.0);
                 if !href.trim().is_empty() && melhor {
-                    best = Some((rank, href));
+                    best = Some((score, href));
                 }
             }
         }
@@ -810,6 +836,24 @@ fn sniff_ext(bytes: &[u8], ctype: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+fn favicon_cache_valido(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > ICON_MAX {
+        return false;
+    }
+    if matches!(
+        sniff_ext(bytes, ""),
+        Some("png" | "jpg" | "gif" | "webp" | "ico")
+    ) {
+        return true;
+    }
+    // SVG é texto e não tem magic bytes fixos. Aceita raiz SVG direta ou XML
+    // com elemento SVG, mas não confia apenas no Content-Type declarado pelo site.
+    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
+    let prefix = prefix.trim_start_matches('\u{feff}').trim_start();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg"))
 }
 
 #[allow(dead_code)]
@@ -1256,6 +1300,16 @@ mod testes {
         );
     }
 
+    #[test]
+    fn cache_de_favicon_exige_bytes_de_imagem_validos() {
+        assert!(favicon_cache_valido(b"\x89PNG\r\n\x1a\nresto"));
+        assert!(favicon_cache_valido(b"GIF89a"));
+        assert!(favicon_cache_valido(b"<?xml version='1.0'?><svg></svg>"));
+        assert!(!favicon_cache_valido(b"<html>Access denied</html>"));
+        assert!(!favicon_cache_valido(b""));
+        assert!(!favicon_cache_valido(&vec![0u8; ICON_MAX + 1]));
+    }
+
     /// Link que **é** a mídia (GIF do tenor, print no imgur) é reconhecido pela
     /// extensão; página normal não é.
     #[test]
@@ -1342,6 +1396,36 @@ mod testes {
     fn attr_sem_aspas_e_case_insensitive() {
         let t = concat!("<META CONTENT=abc", "def>");
         assert_eq!(attr_value(t, "content").as_deref(), Some("abcdef"));
+    }
+
+    #[test]
+    fn favicon_respeita_tokens_rel_e_tamanho() {
+        let html = concat!(
+            "<link rel='noticon' href='/falso.png'>",
+            "<link rel='icon' sizes='16x16' href='/pequeno.png'>",
+            "<link rel='shortcut icon' sizes='48x48' href='/medio.png'>",
+            "<link rel='icon' sizes='any' href='/vetorial.svg'>",
+            "<link rel='mask-icon' href='/mascara.svg'>",
+        );
+        assert_eq!(find_icon(html).as_deref(), Some("/vetorial.svg"));
+
+        let apple = concat!(
+            "<link rel='icon' sizes='any' href='/vetorial.svg'>",
+            "<link rel='apple-touch-icon' sizes='180x180' href='/touch.png'>",
+        );
+        assert_eq!(find_icon(apple).as_deref(), Some("/touch.png"));
+    }
+
+    #[test]
+    fn registrable_usa_public_suffix_list_completa() {
+        assert_eq!(registrable("cdn.discordapp.com"), "discordapp.com");
+        assert_eq!(registrable("www.exemplo.com.br"), "exemplo.com.br");
+        assert_eq!(registrable("a.b.example.co.uk"), "example.co.uk");
+        // github.io é um sufixo privado: cada projeto tem domínio registrável próprio.
+        assert_eq!(
+            registrable("assets.meuprojeto.github.io"),
+            "meuprojeto.github.io"
+        );
     }
 
     #[test]

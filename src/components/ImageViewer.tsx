@@ -204,7 +204,18 @@ export function ImageViewer({
   // Esc/Espaço fecham **aqui** e não vazam para os atalhos do app.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === " " || e.code === "Space") {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if (e.key === " " || e.code === "Space") {
+        // Keep native video controls (play/pause) and other controls usable.
+        const target = e.target instanceof HTMLElement ? e.target : null;
+        if (target?.closest("video, button, input, textarea, select, [contenteditable='true']")) {
+          return;
+        }
         e.preventDefault();
         e.stopImmediatePropagation();
         onClose();

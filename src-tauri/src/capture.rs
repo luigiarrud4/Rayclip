@@ -243,7 +243,45 @@ pub fn looks_like_link(s: &str) -> bool {
         return false;
     }
     let low = t.to_ascii_lowercase();
-    low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.")
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("www.") {
+        return true;
+    }
+
+    // O Raycast também reconhece domínios copiados sem esquema, por exemplo
+    // `hypetvbr.com`. O Rayclip os classificava como texto e, por isso, nunca
+    // chegava a solicitar o favicon. Exige um host público com ponto e TLD
+    // alfabético para evitar transformar palavras comuns em links.
+    if t.is_empty() || t.chars().any(|c| matches!(c, '@' | '<' | '>' | '\\')) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(&format!("https://{t}")) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && labels.last().is_some_and(|tld| {
+            tld.len() >= 2
+                && tld.chars().all(|c| c.is_ascii_alphabetic())
+                // Extensões comuns de arquivo não devem virar domínios.
+                && !matches!(
+                    *tld,
+                    "txt" | "md" | "pdf" | "doc" | "docx" | "rtf" | "csv" | "json"
+                        | "xml" | "yaml" | "yml" | "toml" | "log" | "ini" | "exe"
+                        | "msi" | "zip" | "rar" | "7z" | "png" | "jpg" | "jpeg"
+                        | "gif" | "webp" | "svg" | "mp3" | "mp4" | "mov" | "wav"
+                        | "html" | "css" | "js" | "ts" | "tsx" | "jsx" | "py" | "rs"
+                )
+        })
 }
 
 pub fn looks_like_color(s: &str) -> bool {
@@ -827,8 +865,14 @@ mod testes {
         assert!(looks_like_link("HTTP://X.COM"));
         assert!(looks_like_link("Https://x.com"));
         assert!(looks_like_link("www.x.com"));
+        assert!(looks_like_link("hypetvbr.com"));
+        assert!(looks_like_link("hypetvbr.com/"));
+        assert!(looks_like_link("sub.example.com/path"));
         assert!(!looks_like_link("oi mundo"));
         assert!(!looks_like_link("arquivo.txt"));
+        assert!(!looks_like_link("localhost"));
+        assert!(!looks_like_link("email@example.com"));
+        assert!(!looks_like_link("-invalid.com"));
     }
 
     #[test]

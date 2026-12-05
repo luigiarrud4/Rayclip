@@ -32,11 +32,12 @@ export function ActionPanel({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (actions.length === 0) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         onClose();
+      } else if (actions.length === 0) {
+        return;
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
         onIndex((index + 1) % actions.length);

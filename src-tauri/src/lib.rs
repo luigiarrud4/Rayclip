@@ -4766,14 +4766,16 @@ fn capture_cycle(app: &AppHandle) {
 
 fn start_watcher(app: AppHandle) {
     LAST_SEQ.store(win32::sequence_number(), Ordering::SeqCst);
-    // Coalesce notificações: durante uma captura lenta, não precisamos enfileirar
-    // cada polling/evento individual. Um único sinal pendente basta para reler
-    // a sequência mais recente do clipboard e impede crescimento ilimitado da fila.
+    // Coalesce notificações: durante uma captura lenta, um único sinal pendente
+    // basta para reler a sequência mais recente e impede crescimento ilimitado
+    // da fila. Isso prioriza o estado mais novo, mas não preserva snapshots de
+    // cópias intermediárias: WM_CLIPBOARDUPDATE não carrega os bytes copiados.
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
 
-    // 1) Listener do Windows (`AddClipboardFormatListener`): avisa no **instante**
-    //    da cópia. Era o que faltava: com polling de 320 ms, duas cópias
-    //    seguidas na mesma janela de tempo perdiam a primeira para sempre.
+    // 1) Listener do Windows (`AddClipboardFormatListener`): reduz a latência
+    //    em relação ao polling, notificando assim que o clipboard muda. O worker
+    //    lê o conteúdo depois; cópias substituídas antes dessa leitura não podem
+    //    ser reconstruídas a partir da mensagem.
     let tx_listener = tx.clone();
     win32::on_clipboard_change(move || {
         let _ = tx_listener.try_send(());

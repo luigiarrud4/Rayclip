@@ -85,7 +85,7 @@ pub struct Settings {
     pub max_entries: usize,
     /// Dias de retenção (0 = ilimitado).
     pub retention_days: u32,
-    /// Desativar o Win+V do Windows (DisabledHotkeys) e usar o nosso atalho.
+    /// Desativar o Win+V nativo e registrar Win+V para abrir o Rayclip.
     pub replace_win_v: bool,
     /// Ignorar conteúdo vindo de gerenciadores de senha.
     pub ignore_password_managers: bool,
@@ -132,13 +132,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            show_hotkey: "Alt+Space".into(),
-            paste_hotkey: "Ctrl+Shift+V".into(),
+            show_hotkey: "Super+V".into(),
+            paste_hotkey: "Alt+Space".into(),
             paste_plain_default: false,
             keep_open_after_paste: false,
             max_entries: crate::store::MAX_ENTRIES,
             retention_days: 0,
-            replace_win_v: false,
+            replace_win_v: true,
             ignore_password_managers: true,
             capture_sensitive: false,
             ocr_enabled: true,
@@ -206,7 +206,7 @@ impl Settings {
             file.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
-            std::fs::rename(&temp, path).map_err(|e| e.to_string())
+            crate::update::replace_path_atomic(&temp, path)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temp);
@@ -360,6 +360,17 @@ mod testes {
         // Pedido do usuário (v0.1.61): instalação nova já vem ligada, e o
         // `POSTINSTALL` do NSIS também liga por `--iniciar-com-windows`.
         assert!(Settings::default().launch_at_login);
+    }
+
+    #[test]
+    fn assume_win_v_por_padrao_sem_remover_atalho_alternativo() {
+        let cfg = Settings::default();
+        assert!(cfg.replace_win_v);
+        assert_eq!(cfg.show_hotkey, "Super+V");
+        assert_eq!(cfg.paste_hotkey, "Alt+Space");
+        // Confirma que o parser real do plugin Tauri aceita Win como Super.
+        let atalho = tauri_plugin_global_shortcut::Shortcut::try_from(cfg.show_hotkey.as_str());
+        assert!(atalho.is_ok(), "Super+V precisa ser um atalho registrável");
     }
 
     #[test]

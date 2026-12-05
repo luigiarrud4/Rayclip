@@ -192,7 +192,11 @@ impl Store {
                     for pragma in [
                         "PRAGMA secure_delete = ON;",
                         "PRAGMA journal_mode = DELETE;",
-                        "PRAGMA synchronous = NORMAL;",
+                        // O banco usa journal DELETE (não WAL). Nesse modo,
+                        // NORMAL pode perder consistência após queda de energia;
+                        // FULL preserva commits confirmados e é a escolha segura
+                        // para o histórico pessoal do usuário.
+                        "PRAGMA synchronous = FULL;",
                     ] {
                         if let Err(e) = db.exec(pragma) {
                             crate::log(&format!("db: {pragma} falhou: {e}"));

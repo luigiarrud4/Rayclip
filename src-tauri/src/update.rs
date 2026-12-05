@@ -281,11 +281,10 @@ fn sibling(exe: &Path, sufixo: &str) -> PathBuf {
 /// Substitui um arquivo em uma única operação do Windows. O executável atual
 /// pode continuar mapeado pelo processo; MOVEFILE_REPLACE_EXISTING mantém o
 /// nome antigo disponível até a troca ser concluída.
-fn replace_path_atomic(source: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) fn replace_path_atomic(source: &Path, destination: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        REPLACEFILE_WRITE_THROUGH,
     };
     let source_w: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
     let destination_w: Vec<u16> = destination
@@ -308,7 +307,7 @@ fn replace_path_atomic(source: &Path, destination: &Path) -> Result<(), String> 
                 destination_w.as_ptr(),
                 source_w.as_ptr(),
                 backup_w.as_ptr(),
-                REPLACEFILE_WRITE_THROUGH,
+                0,
                 std::ptr::null(),
                 std::ptr::null(),
             )

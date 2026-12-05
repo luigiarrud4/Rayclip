@@ -111,6 +111,8 @@ export default function App() {
     id: string;
     text: string;
     loading: boolean;
+    loadError?: boolean;
+    saving?: boolean;
   } | null>(null);
   /** Janela (em minutos) aguardando confirmação de "apagar recentes". */
   const [confirmRecent, setConfirmRecent] = useState<number | null>(null);
@@ -651,30 +653,62 @@ export default function App() {
     setEditing({ id: e.id, text: e.text, loading: true });
     try {
       const full = await api.entryText(e.id);
+      if (full === null) throw new Error("Full content is unavailable");
       setEditing((cur) =>
-        cur && cur.id === e.id ? { ...cur, text: full ?? cur.text, loading: false } : cur
+        cur && cur.id === e.id
+          ? { ...cur, text: full, loading: false, loadError: false }
+          : cur
       );
     } catch {
-      setEditing((cur) => (cur ? { ...cur, loading: false } : cur));
+      setEditing((cur) =>
+        cur && cur.id === e.id ? { ...cur, loading: false, loadError: true } : cur
+      );
     }
   }, []);
+
+  const retryEditLoad = useCallback(async () => {
+    const cur = editing;
+    if (!cur || cur.loading || cur.saving) return;
+    setEditing({ ...cur, loading: true, loadError: false });
+    try {
+      const full = await api.entryText(cur.id);
+      if (full === null) throw new Error("Full content is unavailable");
+      setEditing((latest) =>
+        latest && latest.id === cur.id
+          ? { ...latest, text: full, loading: false, loadError: false }
+          : latest
+      );
+    } catch {
+      setEditing((latest) =>
+        latest && latest.id === cur.id
+          ? { ...latest, loading: false, loadError: true }
+          : latest
+      );
+    }
+  }, [editing]);
 
   const saveEdit = useCallback(
     async (text: string) => {
       const cur = editing;
-      if (!cur) return;
-      setEditing(null);
+      if (!cur || cur.loading || cur.loadError || cur.saving) return;
+      setEditing({ ...cur, saving: true });
       try {
         await api.updateEntryContent(cur.id, text);
         await refresh();
+        setEditing(null);
         flash(t("Entry saved"));
       } catch (e) {
+        // Keep the dialog and draft open if the write fails.
+        setEditing((latest) =>
+          latest && latest.id === cur.id ? { ...latest, saving: false } : latest
+        );
         report(
           "err",
           t("Could not save — {msg}", {
             msg: e instanceof Error ? e.message : String(e),
           })
         );
+        return;
       }
       focusSearch();
     },
@@ -1678,11 +1712,14 @@ export default function App() {
           title={editing.text.split("\n")[0].slice(0, 80)}
           initial={editing.text}
           loading={editing.loading}
+          loadError={editing.loadError}
+          saving={editing.saving}
           t={t}
           onCancel={() => {
             setEditing(null);
             focusSearch();
           }}
+          onRetry={() => void retryEditLoad()}
           onSave={(text) => void saveEdit(text)}
         />
       )}

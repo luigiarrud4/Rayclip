@@ -16,6 +16,28 @@ fn dimensoes_validas(w: u32, h: u32) -> bool {
         .is_some_and(|pixels| pixels > 0 && pixels <= MAX_IMAGE_PIXELS)
 }
 
+/// Converte RGBA top-down em BGRA bottom-up no mesmo buffer.
+fn rgba_to_dib(mut pixels: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(h as usize)?;
+    if pixels.len() != expected || expected == 0 {
+        return None;
+    }
+    let rows = h as usize;
+    for y in 0..(rows / 2) {
+        let opposite = rows - 1 - y;
+        let split = opposite.checked_mul(row_bytes)?;
+        let (before, after) = pixels.split_at_mut(split);
+        let top = &mut before[y * row_bytes..(y + 1) * row_bytes];
+        let bottom = &mut after[..row_bytes];
+        top.swap_with_slice(bottom);
+    }
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(pixels)
+}
+
 macro_rules! cstr16 {
     ($s:expr) => {{
         let mut v: Vec<u16> = $s.encode_utf16().collect();
@@ -57,13 +79,27 @@ pub fn write_image(png_path: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::dimensoes_validas;
+    use super::{dimensoes_validas, rgba_to_dib};
 
     #[test]
     fn rejeita_dimensoes_que_excedem_o_limite_de_memoria() {
         assert!(dimensoes_validas(3840, 2160));
         assert!(!dimensoes_validas(10_000, 10_000));
         assert!(!dimensoes_validas(0, 100));
+    }
+
+    #[test]
+    fn converte_rgba_para_dib_sem_alterar_pixels_ou_alpha() {
+        // Duas linhas: vermelho/verde em cima, azul/transparente embaixo.
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 0,
+        ];
+        let dib = rgba_to_dib(rgba, 2, 2).unwrap();
+        assert_eq!(
+            dib,
+            vec![255, 0, 0, 255, 30, 20, 10, 0, 0, 0, 255, 255, 0, 255, 0, 128,]
+        );
+        assert!(rgba_to_dib(vec![0; 3], 1, 1).is_none());
     }
 }
 
@@ -76,24 +112,11 @@ fn publish(img: image::DynamicImage, bytes: &[u8], is_gif: bool) -> Result<(), S
         .filter(|n| *n <= u32::MAX as usize && (w as u64) * (h as u64) <= MAX_IMAGE_PIXELS)
         .ok_or_else(|| "imagem grande demais para o clipboard".to_string())?;
     // Só aloque os pixels depois de validar dimensões e overflow.
-    let rgba = img.to_rgba8();
-    let pixels = rgba.as_raw();
-    if pixels.len() < dib_len {
-        return Err("buffer RGBA inconsistente".into());
-    }
-    let mut dib = vec![0u8; dib_len];
-    for y in 0..hu {
-        let src = y * wu * 4;
-        let dst = (hu - 1 - y) * wu * 4;
-        for x in 0..wu {
-            let i = src + x * 4;
-            let o = dst + x * 4;
-            dib[o] = pixels[i + 2];
-            dib[o + 1] = pixels[i + 1];
-            dib[o + 2] = pixels[i];
-            dib[o + 3] = pixels[i + 3];
-        }
-    }
+    // Consome o DynamicImage: quando o decoder já entregou RGBA8, evita a
+    // cópia que `to_rgba8()` faria. Reaproveitamos o mesmo buffer como DIB.
+    let dib = rgba_to_dib(img.into_rgba8().into_raw(), w, h)
+        .filter(|pixels| pixels.len() == dib_len)
+        .ok_or_else(|| "buffer RGBA inconsistente".to_string())?;
 
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::DeleteObject;
