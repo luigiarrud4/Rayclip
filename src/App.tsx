@@ -73,6 +73,14 @@ export default function App() {
   const [panelIndex, setPanelIndex] = useState(0);
   const [hint, setHint] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // A página de Configurações pode abrir diálogos e menus que transferem o foco
+  // para janelas nativas; nesses casos o auto-hide deve ficar suspenso por inteiro.
+  useEffect(() => {
+    void api.setSettingsPageOpen(settingsOpen);
+    return () => {
+      void api.setSettingsPageOpen(false);
+    };
+  }, [settingsOpen]);
   // Seção das Configurações que abre ao clicar no aviso de atualização.
   const [settingsSection, setSettingsSection] = useState<"preferences" | "updates">(
     "preferences"
@@ -87,6 +95,8 @@ export default function App() {
   const [zoomArmed, setZoomArmed] = useState(false);
   /** Ids aguardando confirmação de exclusão (só para seleção múltipla). */
   const [confirmIds, setConfirmIds] = useState<string[] | null>(null);
+  /** Segunda confirmação para a limpeza geral do histórico. */
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   // Trocar de entrada (seta, clique, filtro) sempre desarma o zoom da prévia.
   useEffect(() => {
     setZoomArmed(false);
@@ -280,7 +290,6 @@ export default function App() {
       listen("clipboard:new", refreshSoon),
       listen("clipboard:changed", refreshSoon),
       listen("clipboard:focus", () => {
-        setQuery("");
         setPanelOpen(false);
         // Ao reabrir a janela o zoom da prévia volta a ficar solto: senão o
         // primeiro scroll já ampliaria em vez de rolar a coluna.
@@ -628,6 +637,23 @@ export default function App() {
     async (id: string | null | undefined) => {
       if (!id) return;
       await attempt(t("Copy"), () => api.copyEntry(id), t("Copied to clipboard"));
+      setPanelOpen(false);
+    },
+    [attempt, t]
+  );
+
+  const copyLinkText = useCallback(
+    async (entry: Entry) => {
+      const parts = [entry.link?.title, entry.link?.description]
+        .map((value) => value?.trim())
+        .filter((value): value is string => !!value);
+      const unique = parts.filter((value, index) => parts.indexOf(value) === index);
+      if (!unique.length) return;
+      await attempt(
+        t("Copy link text"),
+        () => api.copyText(unique.join("\n\n")),
+        t("Copied to clipboard")
+      );
       setPanelOpen(false);
     },
     [attempt, t]
@@ -1167,6 +1193,17 @@ export default function App() {
       },
     ];
 
+    // Cartões de links exibem título e descrição próprios. Permite copiar
+    // exatamente esse conteúdo legível, sem incluir a URL no clipboard.
+    if (selected.kind === "link" && (selected.link?.title || selected.link?.description)) {
+      list.splice(Math.max(0, list.findIndex((a) => a.id === "copy") + 1), 0, {
+        id: "copy-link-text",
+        label: t("Copy link text"),
+        icon: <TextIcon size={15} />,
+        run: () => void copyLinkText(selected),
+      });
+    }
+
     // Fixado: dá para reordenar dentro do grupo "Fixados" (igual ao Raycast).
     if (selected.pinned && selection.length <= 1) {
       list.push(
@@ -1315,7 +1352,10 @@ export default function App() {
         icon: <TrashIcon size={15} />,
         keys: keycaps(K.delete),
         danger: true,
-        run: () => void remove(selected.id),
+        run: () => {
+          setPanelOpen(false);
+          setConfirmIds([selected.id]);
+        },
       },
       {
         id: "clear",
@@ -1323,11 +1363,9 @@ export default function App() {
         icon: <ClearIcon size={15} />,
         keys: keycaps(K.clearAll),
         danger: true,
-        run: async () => {
-          await api.clearEntries(true);
-          await refresh();
+        run: () => {
           setPanelOpen(false);
-          flash(t("History cleared"));
+          setConfirmClearAll(true);
         },
       }
     );
@@ -1345,7 +1383,7 @@ export default function App() {
       });
     }
     return list;
-  }, [selected, paste, copy, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
+  }, [selected, paste, copy, copyLinkText, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
 
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
@@ -1464,13 +1502,13 @@ export default function App() {
         else void paste(selected?.id, e.shiftKey, false);
       } else if (matchAccel(e, K.clearAll)) {
         e.preventDefault();
-        await api.clearEntries(true);
-          await refresh();
+        setPanelOpen(false);
+        setConfirmClearAll(true);
       } else if (matchAccel(e, K.delete)) {
         e.preventDefault();
-        // Seleção múltipla apaga todas as marcadas — e isso pede confirmação.
+        // Toda exclusão explícita, inclusive de uma única entrada, pede confirmação.
         if (selection.length > 1) setConfirmIds([...selection]);
-        else if (selected) await remove(selected.id);
+        else if (selected) setConfirmIds([selected.id]);
       } else if (matchAccel(e, K.rename) && selected && selection.length <= 1) {
         e.preventDefault();
         startRename(selected.id);
@@ -1705,6 +1743,29 @@ export default function App() {
           t={t}
           onCancel={() => setConfirmIds(null)}
           onConfirm={() => void deleteMany(confirmIds)}
+        />
+      )}
+      {confirmClearAll && (
+        <ConfirmDialog
+          title={t("Clear all history?")}
+          message={t("All unpinned entries will be permanently deleted. Pinned entries will remain. This cannot be undone.")}
+          items={[]}
+          confirmLabel={t("Clear history")}
+          t={t}
+          onCancel={() => setConfirmClearAll(false)}
+          onConfirm={() => {
+            setConfirmClearAll(false);
+            void (async () => {
+              try {
+                const result = await api.clearEntries(true);
+                await refresh();
+                setSelection([]);
+                flash(t("{n} entries deleted", { n: result.removed }));
+              } catch (e) {
+                report("err", t("Delete failed - {msg}", { msg: e instanceof Error ? e.message : String(e) }));
+              }
+            })();
+          }}
         />
       )}
       {editing && (

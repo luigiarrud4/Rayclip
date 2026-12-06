@@ -117,6 +117,12 @@ export interface Settings {
   theme: string;
   /** Cor de destaque (#rrggbb). */
   accent: string;
+  /** Cor personalizada do painel de ações; vazio usa o tema. */
+  menuColor: string;
+  /** Cores extras do tema personalizado. */
+  panelColor: string;
+  textColor: string;
+  borderColor: string;
   /** Fundo translúcido (Mica) — dá para ver o que está atrás da janela. */
   translucent: boolean;
   /** Cor de fundo escolhida à mão (`#RRGGBB`). Vazio = a do tema. */

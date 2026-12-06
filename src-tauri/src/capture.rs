@@ -167,6 +167,39 @@ pub fn read_current(
         }
     }
 
+    // Discord e alguns aplicativos baseados em Chromium publicam a imagem em
+    // um formato registrado ("PNG" / "image/png") sem oferecer CF_BITMAP ou
+    // CF_DIB. Esses formatos são HGLOBAL independentes e precisam ser lidos
+    // explicitamente, assim como CF_DIBV5.
+    for name in [
+        "PNG",
+        "image/png",
+        "JFIF",
+        "image/jpeg",
+        "JPEG",
+        "image/webp",
+    ] {
+        let Some(format) = clipboard_win::raw::register_format(name) else {
+            continue;
+        };
+        let size = clipboard_win::raw::size(format.get()).map(|n| n.get());
+        if !size.is_some_and(|n| (8..=IMAGE_MAX).contains(&n)) {
+            continue;
+        }
+        let mut raw = Vec::new();
+        if formats::RawData(format.get())
+            .read_clipboard(&mut raw)
+            .is_ok()
+            && raw.len() <= IMAGE_MAX
+            && imagem_clipboard_reconhecida(&raw)
+        {
+            crate::log(&format!(
+                "capture: imagem recebida via formato registrado {name}"
+            ));
+            return Ok(Some(Captured::Image(raw)));
+        }
+    }
+
     if clipboard_bitmap_is_safe() {
         let mut bmp: Vec<u8> = Vec::new();
         if formats::Bitmap.read_clipboard(&mut bmp).is_ok()
@@ -235,6 +268,12 @@ pub fn read_current(
         }
     }
     Ok(None)
+}
+
+fn imagem_clipboard_reconhecida(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
 }
 
 pub fn looks_like_link(s: &str) -> bool {
@@ -857,6 +896,15 @@ mod testes {
 
         dib[4..8].copy_from_slice(&i32::MAX.to_le_bytes());
         assert!(dib_to_png(&dib).is_none());
+    }
+
+    #[test]
+    fn reconhece_imagens_publicadas_em_formatos_registrados_do_clipboard() {
+        assert!(imagem_clipboard_reconhecida(b"\x89PNG\r\n\x1a\nconteudo"));
+        assert!(imagem_clipboard_reconhecida(&[0xff, 0xd8, 0xff, 0xe0]));
+        assert!(imagem_clipboard_reconhecida(b"RIFFxxxxWEBPconteudo"));
+        assert!(!imagem_clipboard_reconhecida(b"texto copiado"));
+        assert!(!imagem_clipboard_reconhecida(b"GIF89a"));
     }
 
     #[test]

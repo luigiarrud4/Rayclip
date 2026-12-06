@@ -196,6 +196,11 @@ export function SettingsPage({
   const [importing, setImporting] = useState<{ done: number; total: number } | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [toast, setToast] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
+  const [accentDraft, setAccentDraft] = useState("#4FA3F8");
+  const [menuDraft, setMenuDraft] = useState("");
+  const [customTarget, setCustomTarget] = useState<"background" | "panel" | "text" | "accent" | "menu" | "border">("panel");
+  const [restartPrompt, setRestartPrompt] = useState(false);
+  const [restartingExplorer, setRestartingExplorer] = useState(false);
   // Atualização: a release já encontrada em segundo plano chega por prop.
   const [release, setRelease] = useState<UpdateInfo | null>(availableUpdate ?? null);
   const [checking, setChecking] = useState(false);
@@ -345,6 +350,26 @@ export function SettingsPage({
   // Cada clique inicia um save; a resposta do save anterior pode chegar
   // depois e regravar o estado velho (o toggle "voltava" sozinho).
   const saveSeq = useRef(0);
+  // O seletor nativo de cores tira o foco da WebView enquanto permanece aberto.
+  // Só liberamos a proteção quando o Windows devolve o foco à janela — o blur
+  // do próprio input acontece ao ABRIR o seletor, não ao fechá-lo.
+  const colorPickerActive = useRef(false);
+  const openColorPicker = () => {
+    colorPickerActive.current = true;
+    void api.setColorPickerOpen(true);
+  };
+
+  useEffect(() => {
+    const onWindowFocus = () => {
+      if (!colorPickerActive.current) return;
+      colorPickerActive.current = false;
+      // Dá tempo para o Windows/WebView2 estabilizar o foco antes de liberar
+      // o watchdog de ocultação automática.
+      window.setTimeout(() => void api.setColorPickerOpen(false), 250);
+    };
+    window.addEventListener("focus", onWindowFocus);
+    return () => window.removeEventListener("focus", onWindowFocus);
+  }, []);
 
   /**
    * Traduz os avisos do backend. O Rust manda códigos estáveis
@@ -380,6 +405,7 @@ export function SettingsPage({
   const pendente = useRef<Settings | null>(null);
   const timer = useRef<number | null>(null);
   const pedeStatus = useRef(false);
+  const pedeExplorer = useRef(false);
 
   const efetivar = async () => {
     if (timer.current !== null) {
@@ -406,6 +432,10 @@ export function SettingsPage({
         if (seq !== saveSeq.current) return;
         setSys(status);
       }
+      if (pedeExplorer.current) {
+        pedeExplorer.current = false;
+        setRestartPrompt(true);
+      }
       const msg = warnings.length
         ? t("Saved with warnings: {list}", { list: warnings.map(warningText).join(" · ") })
         : t("Settings saved");
@@ -427,9 +457,50 @@ export function SettingsPage({
     setCfg(next);
     onChange?.(next);
     pendente.current = next;
+    if ("replaceWinV" in patch && patch.replaceWinV !== cfg.replaceWinV) {
+      pedeExplorer.current = true;
+    }
     if (campoDoSistema.some((k) => k in patch)) pedeStatus.current = true;
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => void efetivar(), 220);
+  };
+
+  const applyAccentDraft = () => {
+    const raw = accentDraft.trim();
+    const clean = raw.startsWith("#") ? raw : "#" + raw;
+    if (/^#[0-9a-fA-F]{6}$/.test(clean) || /^#[0-9a-fA-F]{8}$/.test(clean)) {
+      void update({ accent: clean.toUpperCase() });
+    } else {
+      setAccentDraft(cfg?.accent ?? "#4FA3F8");
+    }
+  };
+
+  const applyMenuDraft = () => {
+    const raw = menuDraft.trim();
+    const clean = raw.startsWith("#") ? raw : raw ? "#" + raw : "";
+    if (!clean || /^#[0-9a-fA-F]{6}$/.test(clean) || /^#[0-9a-fA-F]{8}$/.test(clean)) {
+      void update({ menuColor: clean.toUpperCase() });
+    } else {
+      setMenuDraft(cfg?.menuColor ?? "");
+    }
+  };
+
+  const applyExplorerRestart = async () => {
+    setRestartingExplorer(true);
+    try {
+      await api.restartExplorer();
+      setRestartPrompt(false);
+      setSys(await api.systemStatus(true));
+      const msg = t("Explorer restarted; Win+V setting applied");
+      setToast({ text: msg, kind: "ok" });
+      onSaved(msg);
+    } catch (e) {
+      const msg = t("Restart failed — {msg}", { msg: String(e) });
+      setToast({ text: msg, kind: "err" });
+      onSaved(msg, "err");
+    } finally {
+      setRestartingExplorer(false);
+    }
   };
 
   // Sair da página (ou da janela) não pode descartar o que ainda está pendente.
@@ -577,7 +648,7 @@ export function SettingsPage({
                     className="theme-chip"
                     data-active={cfg.theme === t.id}
                     title={t.label}
-                    onClick={() => void update({ theme: t.id, accent: t.accent })}
+                    onClick={() => void update({ theme: t.id, accent: t.accent, panelColor: "", textColor: "", borderColor: "" })}
                   >
                     <span
                       className="theme-swatch"
@@ -591,8 +662,83 @@ export function SettingsPage({
                     <span className="theme-label">{t.label}</span>
                   </button>
                 ))}
+                <button
+                  type="button"
+                  className="theme-chip theme-chip-custom"
+                  data-active={cfg.theme === "custom"}
+                  title={t("Personalizado")}
+                  onClick={() => void update({ theme: "custom" })}
+                >
+                  <span className="theme-swatch" style={{ background: cfg.bgColor || "#17191f" }}>
+                    <span className="theme-swatch-accent" style={{ background: cfg.accent }} />
+                  </span>
+                  <span className="theme-label">{t("Personalizado")}</span>
+                </button>
               </div>
             </Field>
+            {cfg.theme === "custom" && (
+              <div className="custom-theme-editor">
+                <div className="custom-theme-head">
+                  <div>
+                    <div className="field-title">{t("Customize every colour")}</div>
+                    <div className="field-desc">{t("Choose a part of the interface, then adjust its colour. The preview marks the selected part.")}</div>
+                  </div>
+                </div>
+                <div className="custom-theme-layout">
+                  <div className="custom-theme-controls">
+                    <label className="field-title" htmlFor="custom-theme-target">{t("Interface part")}</label>
+                    <select id="custom-theme-target" className="custom-theme-select" value={customTarget} onPointerDown={() => void api.setColorPickerOpen(true)} onChange={(e) => { setCustomTarget(e.target.value as typeof customTarget); window.setTimeout(() => void api.setColorPickerOpen(false), 350); }} onBlur={() => window.setTimeout(() => void api.setColorPickerOpen(false), 350)}>
+                      <option value="background">{t("Window background")}</option>
+                      <option value="panel">{t("Panels and cards")}</option>
+                      <option value="text">{t("Text")}</option>
+                      <option value="accent">{t("Accent and selection")}</option>
+                      <option value="menu">{t("Action menu")}</option>
+                      <option value="border">{t("Borders and separators")}</option>
+                    </select>
+                    <div className="custom-theme-color-row">
+                      <label className="accent-picker" title={t("Choose a custom colour")}>
+                        <input type="color" value={({ background: cfg.bgColor || "#0a0a0c", panel: cfg.panelColor || "#17191f", text: cfg.textColor || "#ffffff", accent: cfg.accent.slice(-7), menu: cfg.menuColor.slice(-7) || "#20232a", border: cfg.borderColor || "#707784" })[customTarget]} onPointerDown={openColorPicker} onChange={(e) => {
+                          const value = e.target.value.toUpperCase();
+                          const patch: Partial<Settings> = customTarget === "background" ? { bgColor: value } : customTarget === "panel" ? { panelColor: value } : customTarget === "text" ? { textColor: value } : customTarget === "accent" ? { accent: value } : customTarget === "menu" ? { menuColor: value } : { borderColor: value };
+                          void update({ theme: "custom", ...patch });
+                        }} aria-label={t("Choose a custom colour")} />
+                      </label>
+                      <span className="accent-hex">{({ background: cfg.bgColor || "#0A0A0C", panel: cfg.panelColor || "#17191F", text: cfg.textColor || "#FFFFFF", accent: cfg.accent, menu: cfg.menuColor || "#20232A", border: cfg.borderColor || "#707784" })[customTarget]}</span>
+                      <button type="button" className="btn" onClick={() => {
+                        const patch: Partial<Settings> = customTarget === "background" ? { bgColor: "" } : customTarget === "panel" ? { panelColor: "" } : customTarget === "text" ? { textColor: "" } : customTarget === "accent" ? { accent: THEMES[0].accent } : customTarget === "menu" ? { menuColor: "" } : { borderColor: "" };
+                        void update({ theme: "custom", ...patch });
+                      }}>{t("Reset")}</button>
+                    </div>
+                    <div className="custom-theme-transparency">
+                      <div className="custom-theme-transparency-head">
+                        <span className="field-title">{t("Translucent window")}</span>
+                        <Toggle checked={cfg.translucent} onChange={(v) => void update({ translucent: v })} />
+                      </div>
+                      <div className="field-desc">{t("Enable or disable transparency for your custom theme")}</div>
+                      <div className="slider-row">
+                        <input type="range" min={0} max={65} step={5}
+                          value={cfg.translucent ? Math.round((1 - cfg.bgOpacity) * 100) : 0}
+                          disabled={!cfg.translucent}
+                          onChange={(e) => void update({ bgOpacity: 1 - Number(e.target.value) / 100 })}
+                          aria-label={t("Background transparency")} />
+                        <span className="slider-value">{cfg.translucent ? Math.round((1 - cfg.bgOpacity) * 100) : 0}%</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="custom-theme-preview" aria-label={t("Live colour preview")}>
+                    <div className="custom-preview-window" data-translucent={cfg.translucent} style={{ background: cfg.translucent ? `color-mix(in srgb, ${cfg.bgColor || "var(--window-bg)"} ${Math.round(cfg.bgOpacity * 100)}%, transparent)` : (cfg.bgColor || "var(--window-bg)"), color: cfg.textColor || "var(--fg)", outline: customTarget === "background" ? `2px solid ${cfg.accent}` : undefined }}>
+                      <div className="custom-preview-top" style={{ color: customTarget === "text" ? cfg.accent : undefined }}><span>Rayclip</span><span className="custom-preview-dot" style={{ background: cfg.accent }} /></div>
+                      <div className="custom-preview-card" style={{ background: cfg.panelColor || "var(--panel)", outlineColor: customTarget === "panel" || customTarget === "border" ? cfg.accent : cfg.borderColor || "var(--fg-8)" }}>
+                        <b>{t("Saved item")}</b><small>{t("Preview of your clipboard")}</small>
+                        <span className="custom-preview-button" style={{ background: cfg.accent, color: "#fff", outline: customTarget === "accent" ? "2px solid currentColor" : undefined }}>{t("Selected")}</span>
+                      </div>
+                      <div className="custom-preview-menu" style={{ background: cfg.menuColor || "var(--surface-menu)", outlineColor: customTarget === "menu" || customTarget === "border" ? cfg.accent : cfg.borderColor || "var(--fg-8)" }}>{t("Copy")}　 ·　 {t("Delete")}</div>
+                    </div>
+                    <div className="custom-preview-caption">{t("Preview — {part}", { part: t(({ background: "Window background", panel: "Panels and cards", text: "Text", accent: "Accent and selection", menu: "Action menu", border: "Borders and separators" })[customTarget]) })}</div>
+                  </div>
+                </div>
+              </div>
+            )}
             <Field title={t("Accent colour")} desc={t("Selection, highlight and badges")}>
               <div className="accent-row">
                 {ACCENTS.map((c) => (
@@ -606,14 +752,29 @@ export function SettingsPage({
                     onClick={() => void update({ accent: c })}
                   />
                 ))}
+                <label className="accent-picker" title={t("Choose a custom colour")}>
+                  <input
+                    type="color"
+                    value={/^#[0-9a-fA-F]{8}$/.test(cfg.accent) ? "#" + cfg.accent.slice(3) : cfg.accent.slice(0, 7)}
+                    onChange={(e) => {
+                      const alpha = /^#[0-9a-fA-F]{8}$/.test(cfg.accent) ? cfg.accent.slice(1, 3) : "FF";
+                      const next = ("#" + alpha + e.target.value.slice(1)).toUpperCase();
+                      setAccentDraft(next);
+                      void update({ accent: next });
+                    }}
+                    onPointerDown={openColorPicker}
+                    aria-label={t("Choose a custom colour")}
+                  />
+                </label>
                 <input
                   className="accent-hex"
-                  value={cfg.accent}
+                  value={accentDraft === "#4FA3F8" && cfg.accent !== "#4FA3F8" ? cfg.accent : accentDraft}
                   spellCheck={false}
-                  onChange={(e) => {
-                    const v = e.target.value.trim();
-                    if (/^#[0-9a-fA-F]{6}$/.test(v)) void update({ accent: v });
-                  }}
+                  placeholder="#AARRGGBB"
+                  onFocus={() => setAccentDraft(cfg.accent)}
+                  onChange={(e) => setAccentDraft(e.target.value)}
+                  onBlur={applyAccentDraft}
+                  onKeyDown={(e) => { if (e.key === "Enter") { applyAccentDraft(); (e.target as HTMLInputElement).blur(); } }}
                   aria-label={t("Accent colour hex")}
                 />
               </div>
@@ -653,6 +814,39 @@ export function SettingsPage({
                   }}
                   aria-label={t("Background colour hex")}
                 />
+              </div>
+            </Field>
+            <Field
+              title={t("Action menu colour")}
+              desc={t("Custom background for the actions menu; empty uses the selected theme")}
+            >
+              <div className="accent-row">
+                <label className="accent-picker" title={t("Choose a custom colour")}>
+                  <input
+                    type="color"
+                    value={/^#[0-9a-fA-F]{8}$/.test(cfg.menuColor) ? "#" + cfg.menuColor.slice(3) : (cfg.menuColor || "#20232a").slice(0, 7)}
+                    onChange={(e) => {
+                      const alpha = /^#[0-9a-fA-F]{8}$/.test(cfg.menuColor) ? cfg.menuColor.slice(1, 3) : "FF";
+                      const next = ("#" + alpha + e.target.value.slice(1)).toUpperCase();
+                      setMenuDraft(next);
+                      void update({ menuColor: next });
+                    }}
+                    onPointerDown={openColorPicker}
+                    aria-label={t("Choose a custom colour")}
+                  />
+                </label>
+                <input
+                  className="accent-hex"
+                  value={menuDraft === "" && cfg.menuColor ? cfg.menuColor : menuDraft}
+                  placeholder={t("Theme default")}
+                  spellCheck={false}
+                  onFocus={() => setMenuDraft(cfg.menuColor)}
+                  onChange={(e) => setMenuDraft(e.target.value)}
+                  onBlur={applyMenuDraft}
+                  onKeyDown={(e) => { if (e.key === "Enter") { applyMenuDraft(); (e.target as HTMLInputElement).blur(); } }}
+                  aria-label={t("Action menu colour hex ARGB")}
+                />
+                <button type="button" className="btn" onClick={() => { setMenuDraft(""); void update({ menuColor: "" }); }}>{t("Reset")}</button>
               </div>
             </Field>
             <Field
@@ -1214,6 +1408,18 @@ export function SettingsPage({
         >
           <span className={`status-dot ${toast.kind}`} />
           {toast.text}
+        </div>
+      )}
+      {restartPrompt && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="yt-dialog" role="alertdialog" aria-modal="true">
+            <div className="yt-title">{t("Apply Win+V change now?")}</div>
+            <p className="yt-sub">{t("Windows Explorer must restart for Win+V to change. Open File Explorer windows will close and the taskbar may briefly disappear.")}</p>
+            <div className="yt-foot">
+              <button className="btn" type="button" disabled={restartingExplorer} onClick={() => setRestartPrompt(false)}>{t("Later")}</button>
+              <button className="btn btn-primary" type="button" disabled={restartingExplorer} onClick={() => void applyExplorerRestart()}>{restartingExplorer ? t("Applying…") : t("Restart Explorer now")}</button>
+            </div>
+          </div>
         </div>
       )}
       <button

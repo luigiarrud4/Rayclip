@@ -475,10 +475,12 @@ function EntryRow({
           // domínio — nunca o clipe genérico.
           <SiteIcon entry={entry} />
         ) : entry.kind === "link" && entry.link?.coverVideo ? (
-          // Link cuja capa é o loop de vídeo da página de GIF: ícone de
-          // vídeo, porque é como o usuário o trata (e o filtro "Somente
-          // vídeos" já o conta como vídeo).
-          <KindIcon kind="video" />
+          // Preserva a identidade do site; o pequeno play indica que a capa
+          // desse link é uma animação/vídeo, sem trocar o favicon pelo player.
+          <span className="site-video-glyph">
+            <SiteIcon entry={entry} />
+            <span className="site-video-play" aria-hidden="true" />
+          </span>
         ) : (
           <KindIcon kind={entry.kind} />
         )}

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 const ICON_MAX: usize = 400_000;
 
 /// Versão do buscador de metadados (ver `LinkMeta::fetch_v`).
-pub const FETCH_VERSION: u32 = 6;
+pub const FETCH_VERSION: u32 = 7;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -51,25 +51,25 @@ pub struct LinkMeta {
 /// `http://192.168.0.1/admin` (ou `http://localhost:8080`) faria o app bater
 /// dentro da rede local: o classico SSRF. So passa **http/https** para um host
 /// que resolva **exclusivamente** para enderecos publicos.
-/// Teto para capa de **mídia direta** (GIF de tenor/giphy costuma ter 1–8 MB;
-/// og:image de página fica nos 900 KB de antes).
-const MIDIA_MAX: usize = 12 * 1024 * 1024;
+/// Teto para capa de **mídia direta**. GIFs maiores que os antigos 12 MB também
+/// precisam ser aceitos; o limite continua explícito para manter memória finita.
+const MIDIA_MAX: usize = 24 * 1024 * 1024;
 
 /// Teto de capa de **página**. O teto antigo (900 KB) cortava o GIF no meio com
 /// `read_to_end().take()`: o arquivo era gravado truncado e o cartão mostrava
 /// um GIF parado, pela metade ou em branco — foi o "alguns GIFs não carregam
 /// corretamente". Agora o download é o arquivo inteiro e, se passar do teto, a
 /// capa é **recusada** (imagem nenhuma é melhor que meia imagem).
-const CAPA_MAX: usize = 12 * 1024 * 1024;
+const CAPA_MAX: usize = 24 * 1024 * 1024;
 
 /// Guarda os bytes da capa em `media/covers/<hash da URL>` e devolve a URL do
 /// protocolo próprio. Bytes **crus**: um GIF animado continua animado (é o que
 /// faz o link colado aparecer se mexendo, como no Discord).
 fn guarda_capa(media: &std::path::Path, img_url: &str, bytes: &[u8]) -> Option<String> {
     let key = cover_key(img_url)?;
-    let dir = media.join("covers");
-    std::fs::create_dir_all(&dir).ok()?;
-    std::fs::write(dir.join(&key), bytes).ok()?;
+    if !crate::media_crypto::write(media, "covers", &key, bytes) {
+        return None;
+    }
     Some(format!("http://rayclip.localhost/cover/{key}"))
 }
 
@@ -326,7 +326,7 @@ fn registrable(host: &str) -> String {
 }
 
 /// Arquivo de favicon por host: `media/fav/<host>` (conteúdo cru, sem extensão).
-fn fav_file(media: &std::path::Path, host: &str) -> Option<std::path::PathBuf> {
+fn fav_legacy_file(media: &std::path::Path, host: &str) -> Option<std::path::PathBuf> {
     let safe: String = host
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
@@ -348,19 +348,11 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
     if host.is_empty() {
         return None;
     }
-    let file = fav_file(media, &host)?;
-    if let Ok(meta) = std::fs::metadata(&file) {
-        // O cache pode ter vindo de uma versão antiga, importação ou gravação
-        // interrompida. Tamanho > 0 sozinho não prova que seja uma imagem.
-        let valido = meta.len() > 0
-            && meta.len() <= ICON_MAX as u64
-            && std::fs::read(&file)
-                .map(|bytes| favicon_cache_valido(&bytes))
-                .unwrap_or(false);
-        if valido {
+    let legacy = fav_legacy_file(media, &host)?;
+    if let Some(bytes) = crate::media_crypto::read(media, "fav", &host, Some(&legacy)) {
+        if !bytes.is_empty() && bytes.len() <= ICON_MAX && favicon_cache_valido(&bytes) {
             return Some(format!("http://rayclip.localhost/fav/{host}"));
         }
-        let _ = std::fs::remove_file(&file);
     }
     let root = registrable(&host);
     let mut candidates = vec![host.clone()];
@@ -380,7 +372,9 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
                 continue;
             }
             if let Some((ct2, bytes)) = http_get(&u, ICON_MAX) {
-                if sniff_ext(&bytes, &ct2).is_some() && std::fs::write(&file, &bytes).is_ok() {
+                if sniff_ext(&bytes, &ct2).is_some()
+                    && crate::media_crypto::write(media, "fav", &host, &bytes)
+                {
                     return Some(format!("http://rayclip.localhost/fav/{host}"));
                 }
             }
@@ -392,7 +386,9 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
     // Servidor que não responde a HEAD: tenta um GET direto no primeiro candidato.
     if let Some(u) = fallback {
         if let Some((ct, bytes)) = http_get(&u, ICON_MAX) {
-            if sniff_ext(&bytes, &ct).is_some() && std::fs::write(&file, &bytes).is_ok() {
+            if sniff_ext(&bytes, &ct).is_some()
+                && crate::media_crypto::write(media, "fav", &host, &bytes)
+            {
                 return Some(format!("http://rayclip.localhost/fav/{host}"));
             }
         }
@@ -415,7 +411,9 @@ pub fn favicon_url(media: &std::path::Path, url: &str) -> Option<String> {
         let Some((ct2, bytes)) = http_get(&u, ICON_MAX) else {
             continue;
         };
-        if sniff_ext(&bytes, &ct2).is_some() && std::fs::write(&file, &bytes).is_ok() {
+        if sniff_ext(&bytes, &ct2).is_some()
+            && crate::media_crypto::write(media, "fav", &host, &bytes)
+        {
             return Some(format!("http://rayclip.localhost/fav/{host}"));
         }
     }
@@ -510,16 +508,19 @@ pub fn resolve_icon(
     href: Option<String>,
 ) -> Option<String> {
     let host = host_of(page_url);
-    if let (Some(h), Some(file)) = (href.as_deref(), fav_file(media, &host)) {
-        let exists = std::fs::metadata(&file)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
+    if let Some(h) = href.as_deref() {
+        let legacy = fav_legacy_file(media, &host);
+        let exists = legacy
+            .as_deref()
+            .and_then(|p| crate::media_crypto::read(media, "fav", &host, Some(p)))
+            .is_some();
         if !exists {
             let u = resolve(page_url, h);
             if let Some((ct, bytes)) = http_get(&u, ICON_MAX) {
                 if sniff_ext(&bytes, &ct).is_some() {
-                    let _ = std::fs::write(&file, &bytes);
-                    return Some(format!("http://rayclip.localhost/fav/{host}"));
+                    if crate::media_crypto::write(media, "fav", &host, &bytes) {
+                        return Some(format!("http://rayclip.localhost/fav/{host}"));
+                    }
                 }
             }
         }
@@ -1550,5 +1551,17 @@ __RAYCLIP_CT__";
         assert!(!ip_publico(ip("fd12:3456::1")));
         assert!(!ip_publico(ip("224.0.0.1")));
         assert!(!ip_publico(ip("255.255.255.255")));
+    }
+
+    /// URLs do CDN do Roblox não têm extensão no caminho: o formato real vem
+    /// do Content-Type (com capitalização variável) e da assinatura RIFF/WEBP.
+    #[test]
+    fn imagem_webp_do_roblox_sem_extensao_e_reconhecida() {
+        let url = "https://tr.rbxcdn.com/180DAY-exemplo/768/432/Image/Webp/noFilter&quot";
+        assert_eq!(extensao_de_midia(url), None);
+        let mut bytes = vec![0u8; 24];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        assert_eq!(sniff_ext(&bytes, "image/Webp"), Some("webp"));
     }
 }

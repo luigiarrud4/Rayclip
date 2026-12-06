@@ -5,6 +5,7 @@ mod clipimg;
 mod import;
 mod key;
 mod linkmeta;
+mod media_crypto;
 mod ocr;
 mod search;
 mod settings;
@@ -36,6 +37,8 @@ pub struct AppState {
     pub shown_at: Mutex<std::time::Instant>,
     /// Trava o auto-hide enquanto um diálogo nativo/overlay está aberto.
     pub dialog_open: std::sync::atomic::AtomicBool,
+    /// Configurações permitem abrir controles que tiram o foco; não ocultar a janela nessa tela.
+    pub settings_page_open: std::sync::atomic::AtomicBool,
 }
 
 /// Marca `dialog_open` e solta ao sair do escopo (mesmo com erro).
@@ -1139,6 +1142,29 @@ fn migra_links_para_arquivos(app: &AppHandle) {
         let media = store.media_dir();
         let _ = std::fs::create_dir_all(media.join("fav"));
         let _ = std::fs::create_dir_all(media.join("covers"));
+        // Converte em lote os caches antigos em claro para AES-GCM. A cópia
+        // legada só é removida depois que o novo arquivo foi gravado.
+        for namespace in ["fav", "covers"] {
+            let dir = media.join(namespace);
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                for item in files.flatten() {
+                    let path = item.path();
+                    if !item.file_type().map(|t| t.is_file()).unwrap_or(false)
+                        || path.extension().and_then(|e| e.to_str()) == Some("rcm")
+                    {
+                        continue;
+                    }
+                    let Some(id) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        if media_crypto::write(&media, namespace, id, &bytes) {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
         for e in store.entries.iter_mut() {
             let Some(link) = e.link.as_mut() else {
                 continue;
@@ -1151,13 +1177,7 @@ fn migra_links_para_arquivos(app: &AppHandle) {
             if let Some(host) = host_of_url(&url) {
                 if let Some(data) = link.icon.as_deref().filter(|i| i.starts_with("data:")) {
                     if let Some(bytes) = dec_data_url(data) {
-                        let p = media.join("fav").join(&host);
-                        if !p.exists() {
-                            let _ = std::fs::write(&p, bytes);
-                        }
-                        // Mesmo que o arquivo já existisse (host repetido em
-                        // várias entradas), a entrada passa a apontar para ele.
-                        if p.exists() {
+                        if media_crypto::write(&media, "fav", &host, &bytes) {
                             link.icon = Some(format!("http://rayclip.localhost/fav/{host}"));
                         }
                     }
@@ -1170,11 +1190,7 @@ fn migra_links_para_arquivos(app: &AppHandle) {
             {
                 if let Some(bytes) = dec_data_url(data) {
                     if let Some(key) = linkmeta::cover_key(&format!("{url}#cover")) {
-                        let p = media.join("covers").join(&key);
-                        if !p.exists() {
-                            let _ = std::fs::write(&p, bytes);
-                        }
-                        if p.exists() {
+                        if media_crypto::write(&media, "covers", &key, &bytes) {
                             link.image_path = Some(format!("http://rayclip.localhost/cover/{key}"));
                         }
                     }
@@ -1651,11 +1667,12 @@ fn ocr_one(app: &AppHandle, id: &str) -> bool {
         log(&format!("ocr: no text in {id}"));
         return true;
     };
-    let text: String = text.chars().take(20_000).collect();
     {
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
+            // Não corte o OCR aqui: a projeção da lista já limita o IPC, e o
+            // painel de detalhes busca o texto integral sob demanda.
             e.ocr_text = Some(text);
             let e = e.clone();
             store.touch(&e);
@@ -2057,6 +2074,17 @@ fn webmeta_tentadas() -> std::sync::MutexGuard<'static, std::collections::HashSe
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Links abertos enquanto a janela está visível pedem a capa, mas o WebView2
+/// auxiliar só pode ser criado depois que a janela principal for escondida.
+/// Sem esta fila, a UI marcava a tentativa como feita e o pedido era perdido.
+fn webmeta_pendentes() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// Marca a entrada como já tentada: o `link_pending` para de enfileirar e o
 /// próximo arranque não repete a tentativa.
 fn marcar_tentada(app: &AppHandle, id: &str) {
@@ -2081,23 +2109,25 @@ fn tentar_capas_pendentes(app: AppHandle) {
         return;
     }
     std::thread::spawn(move || {
-        let ids: Vec<String> = {
+        let mut ids: Vec<String> = { webmeta_pendentes().iter().take(2).cloned().collect() };
+        {
             let state = app.state::<AppState>();
             let store = lock_store(&state.store);
             let ja = webmeta_tentadas();
-            let mut v: Vec<String> = Vec::new();
             for e in store.entries.iter().filter(|e| e.kind == "link") {
                 if e.link
                     .as_ref()
                     .is_some_and(|l| l.image_path.is_none() && !l.tried)
                     && !ja.contains(&e.id)
+                    && !ids.contains(&e.id)
                 {
-                    v.push(e.id.clone());
+                    ids.push(e.id.clone());
+                    if ids.len() == 2 {
+                        break;
+                    }
                 }
             }
-            v.truncate(2);
-            v
-        };
+        }
         for id in ids {
             // A janela pode ter voltado a aparecer (atalho): aborta.
             if visible_now(&app) {
@@ -2118,8 +2148,10 @@ fn tentar_capas_pendentes(app: AppHandle) {
                 (url, store.media_dir())
             };
             if url.is_empty() || !webmeta_tentadas().insert(id.clone()) {
+                webmeta_pendentes().remove(&id);
                 continue;
             }
+            webmeta_pendentes().remove(&id);
             buscar_capa_webmeta(app.clone(), id, url, media);
         }
         RODANDO.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2158,9 +2190,11 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
     // thread da UI e congela o app (§8.88). Fica para a próxima vez que a
     // janela esconder (`tentar_capas_pendentes`).
     if visible_now(&app) {
+        webmeta_pendentes().insert(id);
         return Ok(false);
     }
     if webmeta::ocupado() {
+        webmeta_pendentes().insert(id);
         return Ok(false);
     }
     // Uma tentativa por entrada por execução: site sem capa (justbeamit) não
@@ -2169,7 +2203,13 @@ fn link_web_meta(app: AppHandle, state: State<AppState>, id: String) -> Result<b
         return Ok(false);
     }
     let app2 = app.clone();
-    std::thread::spawn(move || buscar_capa_webmeta(app2, id, url, media));
+    std::thread::spawn(move || {
+        buscar_capa_webmeta(app2.clone(), id, url, media);
+        // Se outro link foi enfileirado enquanto o WebView2 estava ocupado,
+        // continua o processamento sem exigir que o usuário esconda a janela
+        // novamente (a janela já está escondida neste caminho).
+        tentar_capas_pendentes(app2);
+    });
     Ok(true)
 }
 
@@ -2329,6 +2369,23 @@ async fn copy_ocr_text(app: AppHandle, id: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Texto OCR integral de uma imagem selecionada. A lista mantém uma projeção
+/// curta para não transferir milhares de caracteres por item em cada busca.
+#[tauri::command]
+async fn entry_ocr_text(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let store = lock_store(&state.store);
+        store
+            .entries
+            .iter()
+            .find(|e| e.id == id && e.kind == "image")
+            .and_then(|e| e.ocr_text.clone())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Quantos itens existem no histórico do Raycast (para o botão do Settings).
@@ -3737,6 +3794,23 @@ fn hide_window(app: AppHandle) {
     }
 }
 
+/// Mantém a janela visível enquanto o seletor nativo de cores do Windows
+/// recebe foco fora do HWND principal.
+#[tauri::command]
+fn set_color_picker_open(app: AppHandle, open: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.dialog_open.store(open, Ordering::SeqCst);
+    }
+}
+
+/// Desativa o auto-hide durante toda a permanência na página de Configurações.
+#[tauri::command]
+fn set_settings_page_open(app: AppHandle, open: bool) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.settings_page_open.store(open, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 async fn reveal_path(path: String) -> Result<(), String> {
     // `exists()` pode bloquear por bastante tempo em caminhos UNC/offline.
@@ -3925,6 +3999,81 @@ fn resposta_midia_com(
     b.body(buf).unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
+/// Resposta Range para capas cifradas: o arquivo é autenticado/descriptografado
+/// em memória (teto de 24 MB) e só o trecho solicitado é enviado ao WebView.
+fn resposta_midia_bytes(
+    bytes: Vec<u8>,
+    mime: &str,
+    range: Option<&str>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{Response, StatusCode};
+    let total = bytes.len();
+    if total == 0 {
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Vec::new())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    }
+    let Some(range) = range else {
+        return Response::builder()
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .body(bytes)
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    };
+    let invalid = || {
+        Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header("Content-Range", format!("bytes */{total}"))
+            .body(Vec::new())
+            .unwrap_or_else(|_| Response::new(Vec::new()))
+    };
+    let Some(spec) = range.trim().strip_prefix("bytes=") else {
+        return invalid();
+    };
+    if spec.contains(',') {
+        return invalid();
+    }
+    let Some((start, end)) = spec.split_once('-') else {
+        return invalid();
+    };
+    let (start, end) = if start.is_empty() {
+        let Ok(suffix) = end.parse::<usize>() else {
+            return invalid();
+        };
+        if suffix == 0 {
+            return invalid();
+        }
+        (total.saturating_sub(suffix), total - 1)
+    } else {
+        let Ok(start) = start.parse::<usize>() else {
+            return invalid();
+        };
+        let end = if end.is_empty() {
+            total - 1
+        } else {
+            match end.parse::<usize>() {
+                Ok(v) => v,
+                Err(_) => return invalid(),
+            }
+        };
+        (start, end.min(total - 1))
+    };
+    if start >= total || start > end {
+        return invalid();
+    }
+    let end = end.min(start.saturating_add(2 * 1024 * 1024 - 1));
+    let body = bytes[start..=end].to_vec();
+    Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", body.len().to_string())
+        .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
+
 #[tauri::command]
 async fn open_url(url: String) -> Result<(), String> {
     // ShellExecute pode aguardar DDE/ativação do navegador e não deve rodar no
@@ -3952,6 +4101,18 @@ async fn youtube_tool_status(app: AppHandle) -> Result<youtube::ToolStatus, Stri
     tauri::async_runtime::spawn_blocking(move || youtube::status(&app))
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn youtube_default_folder(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = app.path().download_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("Could not open Downloads folder: {e}"))?;
+        Ok(folder.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4348,7 +4509,8 @@ fn start_focus_watch(app: AppHandle) {
             let (since, busy) = match app.try_state::<AppState>() {
                 Some(s) => (
                     lock_shown_at(&s.shown_at).elapsed(),
-                    s.dialog_open.load(Ordering::SeqCst),
+                    s.dialog_open.load(Ordering::SeqCst)
+                        || s.settings_page_open.load(Ordering::SeqCst),
                 ),
                 None => continue,
             };
@@ -4409,6 +4571,9 @@ fn try_hide_now(app: &AppHandle, fg_hwnd: isize) {
         log("hook: ignora (dialogo aberto)");
         return;
     }
+    if state.settings_page_open.load(Ordering::SeqCst) {
+        return;
+    }
     if lock_shown_at(&state.shown_at).elapsed() < Duration::from_millis(150) {
         // O clique pode ter vindo junto com a abertura. Em vez de ignorar (o
         // que deixava o app na tela até o watchdog), confirma ao vivo em 160 ms.
@@ -4436,6 +4601,12 @@ fn try_hide_now(app: &AppHandle, fg_hwnd: isize) {
         let app = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(140));
+            if app
+                .try_state::<AppState>()
+                .is_some_and(|s| s.settings_page_open.load(Ordering::SeqCst))
+            {
+                return;
+            }
             if win32::foreground_hwnd() == fg_hwnd && win32::is_window_visible(fg_hwnd) {
                 if let Some(win) = app.get_webview_window("main") {
                     hide_fast(&win, main_hwnd(&app));
@@ -4521,6 +4692,9 @@ fn hide_if_really_left(app: &AppHandle) {
     if state.dialog_open.load(Ordering::SeqCst) {
         return;
     }
+    if state.settings_page_open.load(Ordering::SeqCst) {
+        return;
+    }
     let fg = win32::foreground_hwnd();
     if !win32::hwnd_is_foreign(fg) {
         log("recheck: continua nosso, nao esconde");
@@ -4558,6 +4732,9 @@ fn click_outside(app: &AppHandle, target: isize) {
     };
     if state.dialog_open.load(Ordering::SeqCst) {
         return; // diálogo nativo nosso aberto
+    }
+    if state.settings_page_open.load(Ordering::SeqCst) {
+        return;
     }
     // A janela raiz do ponto é a nossa? (Dentro do app o alvo do clique é um
     // filho do WebView2, que pode nem estar no nosso processo.)
@@ -5038,16 +5215,14 @@ pub fn run() {
                     .chars()
                     .filter(|c| c.is_ascii_hexdigit())
                     .collect();
-                let caminho = media_dir_cacheada(&app).join("covers").join(&key);
-                // Sniff com **leitura parcial** (32 bytes): este handler roda no
-                // thread da UI — ler o arquivo inteiro (até 12 MB) em cada
-                // request de vídeo congelava a janela (§8.86).
-                let mut cab = [0u8; 32];
-                let n = std::fs::File::open(&caminho)
-                    .and_then(|mut f| std::io::Read::read(&mut f, &mut cab))
-                    .unwrap_or(0);
-                let cabeca = &cab[..n];
-                let mime = if n == 0 || cabeca.starts_with(&[0x89, b'P', b'N', b'G']) {
+                let media = media_dir_cacheada(&app);
+                let legacy = media.join("covers").join(&key);
+                let Some(bytes) = media_crypto::read(&media, "covers", &key, Some(&legacy)) else {
+                    return Response::builder().status(StatusCode::NOT_FOUND).body(Vec::new())
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
+                };
+                let cabeca = &bytes[..bytes.len().min(32)];
+                let mime = if cabeca.is_empty() || cabeca.starts_with(&[0x89, b'P', b'N', b'G']) {
                     "image/png"
                 } else if cabeca.starts_with(&[0xFF, 0xD8]) {
                     "image/jpeg"
@@ -5055,7 +5230,7 @@ pub fn run() {
                     "image/gif"
                 } else if linkmeta::capa_e_video(cabeca) {
                     // Capa que é o loop mp4/webm de uma página de GIF.
-                    if n > 12 && &cab[8..12] == b"WEBM" {
+                    if cabeca.len() > 12 && &cabeca[8..12] == b"WEBM" {
                         "video/webm"
                     } else {
                         "video/mp4"
@@ -5074,20 +5249,13 @@ pub fn run() {
                         .get("range")
                         .and_then(|v| v.to_str().ok())
                         .map(|v| v.to_string());
-                    return resposta_midia_com(&caminho, mime, range.as_deref());
+                    return resposta_midia_bytes(bytes, mime, range.as_deref());
                 }
-                let bytes = std::fs::read(&caminho).ok();
-                return match bytes {
-                    Some(b) => Response::builder()
+                return Response::builder()
                         .header("Content-Type", mime)
                         .header("Cache-Control", "public, max-age=31536000, immutable")
-                        .body(b)
-                        .unwrap_or_else(|_| Response::new(Vec::new())),
-                    None => Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(Vec::new())
-                        .unwrap_or_else(|_| Response::new(Vec::new())),
-                };
+                        .body(bytes)
+                        .unwrap_or_else(|_| Response::new(Vec::new()));
             }
             // Vídeo/áudio do histórico: serve o arquivo **do disco** com Range.
             // O caminho é lido do banco a partir do id (a URL nunca carrega
@@ -5121,8 +5289,8 @@ pub fn run() {
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
                     .collect();
                 let media = media_dir_cacheada(&app);
-                let path = media.join("fav").join(&host);
-                let bytes = std::fs::read(&path).ok();
+                let legacy = media.join("fav").join(&host);
+                let bytes = media_crypto::read(&media, "fav", &host, Some(&legacy));
                 if bytes.is_none() && !host.is_empty() {
                     // Cache apagado (ou entrada importada): **nunca baixe aqui**.
                     // Este handler roda no thread da UI — um HTTP lento
@@ -5255,6 +5423,7 @@ pub fn run() {
             ocr_entry,
             ocr_disponivel,
             copy_ocr_text,
+            entry_ocr_text,
             copy_entry,
             paste_entry,
             paste_many,
@@ -5277,10 +5446,13 @@ pub fn run() {
             import_raycast,
             raycast_import_count,
             hide_window,
+            set_color_picker_open,
+            set_settings_page_open,
             entry_text,
             reveal_path,
             open_url,
             youtube_tool_status,
+            youtube_default_folder,
             youtube_install_tools,
             youtube_pick_folder,
             youtube_download,
@@ -5304,6 +5476,7 @@ pub fn run() {
                 shown_at: Mutex::new(std::time::Instant::now()),
                 settings: Mutex::new(cfg.clone()),
                 dialog_open: std::sync::atomic::AtomicBool::new(false),
+                settings_page_open: std::sync::atomic::AtomicBool::new(false),
             });
             {
                 let state = app.state::<AppState>();
@@ -5543,6 +5716,7 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.hide();
                 set_shown(false);
+                tentar_capas_pendentes(window.app_handle().clone());
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                 if window.is_visible().unwrap_or(false) {
@@ -5578,7 +5752,9 @@ pub fn run() {
                         return;
                     }
                     if let Some(state) = app.try_state::<AppState>() {
-                        if state.dialog_open.load(Ordering::SeqCst) {
+                        if state.dialog_open.load(Ordering::SeqCst)
+                            || state.settings_page_open.load(Ordering::SeqCst)
+                        {
                             return;
                         }
                     }
@@ -5592,6 +5768,15 @@ pub fn run() {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(260));
+                    if app
+                        .try_state::<AppState>()
+                        .is_some_and(|s| {
+                            s.dialog_open.load(Ordering::SeqCst)
+                                || s.settings_page_open.load(Ordering::SeqCst)
+                        })
+                    {
+                        return;
+                    }
                     if w.is_visible().unwrap_or(false)
                         && win32::foreground_is_foreign()
                         && !win32::cursor_over_window(hwnd)

@@ -90,27 +90,42 @@ const SCRIPT: &str = r#"
       return e && e.content ? e.content : null;
     }
     var out = [];
-    var v = meta('og:video:secure_url') || meta('og:video:url') || meta('og:video');
-    if (v) out.push(v);
-    var i = meta('og:image:secure_url') || meta('og:image') || meta('twitter:image');
-    if (i) out.push(i);
-    if (!out.length) {
-      // Página montada no cliente: o maior <img> animado do DOM.
-      var melhor = null, area = 0;
-      var imgs = document.querySelectorAll('img');
-      for (var k = 0; k < imgs.length; k++) {
-        var s = (imgs[k].currentSrc || imgs[k].src || '').toLowerCase();
-        if (!/\.(gif|webp)(\?|$)/.test(s)) continue;
-        var a = (imgs[k].naturalWidth || 0) * (imgs[k].naturalHeight || 0);
-        if (a > area) { area = a; melhor = s; }
-      }
-      if (melhor) out.push(melhor);
-      var vids = document.querySelectorAll('video');
-      for (var j = 0; j < vids.length; j++) {
-        var sv = (vids[j].currentSrc || vids[j].src || '').toLowerCase();
-        if (/\.(mp4|webm)(\?|$)/.test(sv) || /data:video/.test(sv)) { out.push(sv); break; }
-      }
+    function add(raw) {
+      if (!raw || typeof raw !== 'string') return;
+      try {
+        var u = new URL(raw, location.href);
+        if ((u.protocol === 'http:' || u.protocol === 'https:') && out.indexOf(u.href) < 0)
+          out.push(u.href);
+      } catch (e) {}
     }
+    // Primeiro os vídeos reais: provedores de GIF costumam publicar um
+    // og:image estático (logo/thumbnail) junto do loop em mp4/webm.
+    add(meta('og:video:secure_url') || meta('og:video:url') || meta('og:video'));
+    var vids = document.querySelectorAll('video');
+    for (var j = 0; j < vids.length; j++) {
+      var video = vids[j];
+      var rawVideo = video.currentSrc || video.src ||
+        (video.querySelector('source') && video.querySelector('source').src) || '';
+      var lowVideo = rawVideo.toLowerCase();
+      if (/\.(mp4|webm|mov)([?#]|$)/.test(lowVideo)) add(rawVideo);
+    }
+    // Algumas páginas montam a animação no DOM e deixam o og:image apontando
+    // para uma imagem genérica. Procura o maior GIF/WebP mesmo quando existe OG.
+    var melhor = null, area = 0;
+    var imgs = document.querySelectorAll('img');
+    for (var k = 0; k < imgs.length; k++) {
+      var rawImage = imgs[k].currentSrc || imgs[k].src || '';
+      if (!/\.(gif|webp)([?#]|$)/i.test(rawImage)) continue;
+      var a = (imgs[k].naturalWidth || 0) * (imgs[k].naturalHeight || 0);
+      if (a > area) { area = a; melhor = rawImage; }
+    }
+    if (melhor) add(melhor);
+    // OG continua como fallback para capas estáticas e páginas tradicionais.
+    // Aguarda a hidratação do DOM antes de aceitar um OG estático sozinho:
+    // Klipy/Tenor podem preencher o player só depois do carregamento inicial.
+    if (!out.length && !window.__rayclipWaitStarted) window.__rayclipWaitStarted = Date.now();
+    if (!out.length && Date.now() - window.__rayclipWaitStarted < 1200) return;
+    add(meta('og:image:secure_url') || meta('og:image') || meta('twitter:image'));
     if (!out.length) return;
     window.__rayclipMeta = 1;
     var b = btoa(unescape(encodeURIComponent(JSON.stringify(out.slice(0, 4)))))

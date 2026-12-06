@@ -29,9 +29,14 @@ export function YoutubeDownloadDialog({
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
-    void api.youtubeToolStatus()
-      .then((status) => { if (active) setTools(status); })
-      .catch((e) => { if (active) setError(String(e)); });
+    void Promise.all([api.youtubeToolStatus(), api.youtubeDefaultFolder()])
+      .then(([status, defaultFolder]) => {
+        if (active) {
+          setTools(status);
+          setFolder(defaultFolder);
+        }
+      })
+      .catch((e) => { if (active) setError(e instanceof Error ? e.message : String(e)); });
     void listen<api.YoutubeProgress>("youtube:progress", (event) => {
       if (active) setProgress(event.payload);
     }).then((stop) => {

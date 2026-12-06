@@ -50,6 +50,7 @@ export const linkWebMeta = (id: string) => invoke<boolean>("link_web_meta", { id
 export const thumbEntry = (id: string) => invoke<void>("thumb_entry", { id });
 export const ocrEntry = (id: string) => invoke<void>("ocr_entry", { id });
 export const copyOcrText = (id: string) => invoke<void>("copy_ocr_text", { id });
+export const entryOcrText = (id: string) => invoke<string | null>("entry_ocr_text", { id });
 
 /// Windows sem o componente de OCR: a interface não pode dizer "nenhum texto".
 let _ocrDisponivel: Promise<boolean> | null = null;
@@ -58,6 +59,12 @@ export const ocrDisponivel = () => {
   return _ocrDisponivel;
 };
 export const hideWindow = () => invoke<void>("hide_window");
+/** Impede o auto-hide enquanto o seletor nativo de cores do Windows está aberto. */
+export const setColorPickerOpen = (open: boolean) =>
+  invoke<void>("set_color_picker_open", { open });
+/** Desativa o auto-hide enquanto a página de Configurações estiver aberta. */
+export const setSettingsPageOpen = (open: boolean) =>
+  invoke<void>("set_settings_page_open", { open });
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
 export type YoutubeToolStatus = { ytDlp: boolean; deno: boolean; ffmpeg: boolean; winget: boolean; toolsDir: string };
@@ -70,6 +77,7 @@ export type YoutubeProgress = {
   state: string;
 };
 export const youtubeToolStatus = () => invoke<YoutubeToolStatus>("youtube_tool_status");
+export const youtubeDefaultFolder = () => invoke<string>("youtube_default_folder");
 export const youtubeInstallTools = (includeFfmpeg: boolean) =>
   invoke<YoutubeToolStatus>("youtube_install_tools", { includeFfmpeg });
 export const youtubePickFolder = () => invoke<string | null>("youtube_pick_folder");

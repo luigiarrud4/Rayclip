@@ -109,6 +109,12 @@ pub struct Settings {
     pub theme: String,
     /// Cor de destaque (hex, ex.: "#4FA3F8").
     pub accent: String,
+    /// Cor do painel de ações (`#RRGGBB` ou `#AARRGGBB`); vazio = tema.
+    pub menu_color: String,
+    /// Paleta do tema personalizado.
+    pub panel_color: String,
+    pub text_color: String,
+    pub border_color: String,
     /// Fundo translúcido (Mica do Windows 11) — dá para ver o que está atrás.
     pub translucent: bool,
     /// Cor de fundo escolhida à mão (`#RRGGBB`). Vazio = a do tema.
@@ -152,6 +158,10 @@ impl Default for Settings {
             hover_preview: false,
             theme: "dark".into(),
             accent: "#4FA3F8".into(),
+            menu_color: String::new(),
+            panel_color: String::new(),
+            text_color: String::new(),
+            border_color: String::new(),
             translucent: true,
             bg_color: String::new(),
             bg_opacity: 0.55,
@@ -322,14 +332,36 @@ impl Settings {
         self.max_entries = self.max_entries.clamp(50, 20_000);
         self.retention_days = self.retention_days.min(3650);
         self.in_app_keys = self.in_app_keys.sanitized();
-        const THEMES: [&str; 5] = ["dark", "light", "midnight", "nord", "rose"];
+        const THEMES: [&str; 6] = ["dark", "light", "midnight", "nord", "rose", "custom"];
         if !THEMES.contains(&self.theme.as_str()) {
             self.theme = def.theme;
         }
         let a = self.accent.trim().to_string();
-        let valid =
-            a.len() == 7 && a.starts_with('#') && a[1..].chars().all(|c| c.is_ascii_hexdigit());
+        let valid = (a.len() == 7 || a.len() == 9)
+            && a.starts_with('#')
+            && a[1..].chars().all(|c| c.is_ascii_hexdigit());
         self.accent = if valid { a } else { def.accent };
+        let menu = self.menu_color.trim().to_string();
+        let menu_valid = menu.is_empty()
+            || ((menu.len() == 7 || menu.len() == 9)
+                && menu.starts_with('#')
+                && menu[1..].chars().all(|c| c.is_ascii_hexdigit()));
+        self.menu_color = if menu_valid { menu } else { String::new() };
+        for color in [
+            &mut self.panel_color,
+            &mut self.text_color,
+            &mut self.border_color,
+        ] {
+            let value = color.trim().to_string();
+            *color = if value.len() == 7
+                && value.starts_with('#')
+                && value[1..].chars().all(|c| c.is_ascii_hexdigit())
+            {
+                value
+            } else {
+                String::new()
+            };
+        }
         const LANGS: [&str; 2] = ["en", "pt-BR"];
         if !LANGS.contains(&self.language.as_str()) {
             self.language = def.language;
@@ -403,6 +435,63 @@ mod testes {
         velho.migrate();
         assert!((velho.bg_opacity - 0.55).abs() < f64::EPSILON);
         assert_eq!(velho.schema, 2);
+    }
+
+    #[test]
+    fn cor_de_destaque_aceita_hex_rgb_e_argb() {
+        let rgb = Settings {
+            accent: "#12AB34".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(rgb.accent, "#12AB34");
+        let argb = Settings {
+            accent: "#8012AB34".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(argb.accent, "#8012AB34");
+        let invalid = Settings {
+            accent: "#GG12AB34".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(invalid.accent, Settings::default().accent);
+        let menu = Settings {
+            menu_color: "#CC102030".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(menu.menu_color, "#CC102030");
+        let invalid_menu = Settings {
+            menu_color: "red; background:url(x)".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(invalid_menu.menu_color, "");
+
+        let custom = Settings {
+            theme: "custom".into(),
+            panel_color: "#18202A".into(),
+            text_color: "#EAF0F8".into(),
+            border_color: "#64748B".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(custom.theme, "custom");
+        assert_eq!(custom.panel_color, "#18202A");
+        assert_eq!(custom.text_color, "#EAF0F8");
+        assert_eq!(custom.border_color, "#64748B");
+        let invalid_custom = Settings {
+            panel_color: "red; background:url(x)".into(),
+            text_color: "#GGGGGG".into(),
+            border_color: "#12345".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(invalid_custom.panel_color, "");
+        assert_eq!(invalid_custom.text_color, "");
+        assert_eq!(invalid_custom.border_color, "");
     }
 
     #[test]

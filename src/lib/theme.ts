@@ -54,12 +54,12 @@ export function setOsTransparency(on: boolean) {
 
 export function applyTheme(
   cfg:
-    | Pick<Settings, "theme" | "accent" | "translucent" | "bgColor" | "bgOpacity">
+    | Pick<Settings, "theme" | "accent" | "menuColor" | "translucent" | "bgColor" | "bgOpacity" | "panelColor" | "textColor" | "borderColor">
     | null
     | undefined
 ) {
   const root = document.documentElement;
-  const theme = THEMES.some((t) => t.id === cfg?.theme) ? cfg!.theme : "dark";
+  const theme = cfg?.theme === "custom" || THEMES.some((t) => t.id === cfg?.theme) ? cfg!.theme : "dark";
   root.dataset.theme = theme;
   // Translúcido (Mica) é o padrão; "off" pinta um fundo sólido.
   root.dataset.translucency = cfg?.translucent !== false && osTransparency ? "on" : "off";
@@ -70,9 +70,25 @@ export function applyTheme(
     cfg?.translucent !== false && osTransparency
   );
   const accent = (cfg?.accent || "#4fa3f8").trim();
-  root.style.setProperty("--accent", accent);
+  root.style.setProperty("--accent", cssAccent(accent));
+  const menuColor = (cfg?.menuColor || "").trim();
+  if (menuColor) root.style.setProperty("--surface-menu", cssAccent(menuColor));
+  else root.style.removeProperty("--surface-menu");
   // sombra/realce derivados do destaque escolhido
   root.style.setProperty("--accent-soft", hexAlpha(accent, 0.28));
+  const palette = cfg;
+  for (const [key, value] of [["--panel", palette?.panelColor], ["--fg", palette?.textColor]] as const) {
+    if (value) root.style.setProperty(key, value);
+    else root.style.removeProperty(key);
+  }
+  for (const [key, amount] of [["--fg-3", 3], ["--fg-5", 5], ["--fg-6", 6], ["--fg-8", 8], ["--fg-10", 10], ["--fg-12", 12], ["--fg-20", 20], ["--fg-40", 40], ["--fg-60", 60], ["--fg-80", 80]] as const) {
+    if (palette?.textColor) root.style.setProperty(key, `color-mix(in srgb, var(--fg) ${amount}%, transparent)`);
+    else root.style.removeProperty(key);
+  }
+  if (palette?.panelColor) root.style.setProperty("--surface-raised", palette.panelColor);
+  else root.style.removeProperty("--surface-raised");
+  if (palette?.borderColor) root.style.setProperty("--color-border-separator", palette.borderColor);
+  else root.style.removeProperty("--color-border-separator");
 }
 
 /**
@@ -142,6 +158,12 @@ function rgbDe(valor: string): { r: number; g: number; b: number } | null {
 }
 
 function hexAlpha(hex: string, alpha: number): string {
+  const argb = /^#([0-9a-f]{8})$/i.exec(hex.trim());
+  if (argb) {
+    const n = parseInt(argb[1].slice(2), 16);
+    const a = parseInt(argb[1].slice(0, 2), 16) / 255 * alpha;
+    return `rgb(${(n >> 16) & 255} ${(n >> 8) & 255} ${n & 255} / ${a})`;
+  }
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return `rgb(79 163 248 / ${alpha})`;
   const n = parseInt(m[1], 16);
@@ -149,4 +171,16 @@ function hexAlpha(hex: string, alpha: number): string {
   const g = (n >> 8) & 255;
   const b = n & 255;
   return `rgb(${r} ${g} ${b} / ${alpha})`;
+}
+
+/** O campo aceita ARGB (#AARRGGBB); CSS espera RGBA ou rgb(). */
+function cssAccent(value: string): string {
+  const m = /^#([0-9a-f]{8})$/i.exec(value);
+  if (!m) return value;
+  const v = m[1];
+  const r = parseInt(v.slice(2, 4), 16);
+  const g = parseInt(v.slice(4, 6), 16);
+  const b = parseInt(v.slice(6, 8), 16);
+  const a = parseInt(v.slice(0, 2), 16) / 255;
+  return `rgb(${r} ${g} ${b} / ${a})`;
 }

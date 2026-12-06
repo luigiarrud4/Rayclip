@@ -28,6 +28,7 @@ clipboard-win = "5"
 ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 base64 = "0.22"
 sha2 = "0.10"
+aes-gcm = "0.10.3"
 zeroize = "1.9.2"
 tauri-plugin-drag = "2.1.1"
 rayclip-drag-text-ole = { path = "drag-text-ole" }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Entry } from "../lib/types";
-import { entryText, linkWebMeta, ocrDisponivel } from "../api";
+import { entryOcrText, entryText, linkWebMeta, ocrDisponivel } from "../api";
 import { displayTitle, fileUrl, formatBytes, mediaUrl, shortPath, youtubeEmbed, youtubeId } from "../lib/format";
 import { FileIcon, FolderIcon } from "../lib/icons";
 import type { T } from "../lib/i18n";
@@ -70,6 +70,7 @@ export function DetailsPane({
   // A lista carrega só os primeiros 16 KB de cada texto (peso do IPC); aqui
   // buscamos o texto integral da entrada selecionada.
   const [fullText, setFullText] = useState<string | null>(null);
+  const [fullOcrText, setFullOcrText] = useState<string | null>(null);
   // Capa do link: se o arquivo sumiu (cache limpo, banco restaurado), a imagem
   // quebra e a prévia fica vazia — aí entra o bloco com o ícone do site.
   const [coverOk, setCoverOk] = useState(true);
@@ -170,6 +171,25 @@ export function DetailsPane({
       window.clearTimeout(timer);
     };
   }, [entryId, entryKind]);
+
+  useEffect(() => {
+    setFullOcrText(null);
+    if (!entryId || entryKind !== "image") return;
+    let alive = true;
+    // O resultado da lista é limitado a 4 KB para manter buscas/listagens leves.
+    // Ao abrir a imagem, buscamos o OCR completo sem impor um teto visual.
+    const timer = window.setTimeout(() => {
+      entryOcrText(entryId)
+        .then((value) => {
+          if (alive) setFullOcrText(value);
+        })
+        .catch(() => {});
+    }, 100);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [entryId, entryKind, entry?.ocrText]);
 
   if (!entry) {
     return (
@@ -509,8 +529,8 @@ export function DetailsPane({
       {entry.kind === "image" && (
         <section className="ocr-section">
           <div className="section-title">{t("Text in Image")}</div>
-          {entry.ocrText ? (
-            <pre className="ocr-text">{entry.ocrText}</pre>
+          {(fullOcrText ?? entry.ocrText) ? (
+            <pre className="ocr-text">{fullOcrText ?? entry.ocrText}</pre>
           ) : (
             <div className="ocr-empty">
               {temOcr ? t("No text detected") : t("OCR unavailable on this Windows")}
