@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -55,6 +55,154 @@ fn read_capped_output<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
         }
     }
     captured
+}
+
+/// Usa sempre o caminho absoluto da pasta escolhida como parte do template.
+/// `--paths home=...` sozinho deixa a resolução do destino a cargo do yt-dlp;
+/// com o diretório no próprio `--output`, vídeo, áudio e pós-processamento
+/// ficam vinculados explicitamente à pasta Downloads (ou à pasta selecionada).
+fn download_output_template(dir: &Path) -> PathBuf {
+    dir.join("%(title).180B [%(id)s].%(ext)s")
+}
+
+/// Observa os arquivos `.part` criados pelo yt-dlp. O progresso do hook mede
+/// bytes recebidos pela rede; este observador confirma os bytes que já existem
+/// no disco, inclusive quando o yt-dlp baixa vídeo e áudio em arquivos separados.
+fn snapshot_partial_files(dir: &Path) -> std::collections::HashSet<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+fn partial_download_bytes(dir: &Path, before: &std::collections::HashSet<PathBuf>) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_partial = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(".part"));
+            if before.contains(&path) || !is_partial || !path.is_file() {
+                return None;
+            }
+            entry.metadata().ok().map(|metadata| metadata.len())
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+fn start_file_progress_watcher(
+    app: AppHandle,
+    dir: PathBuf,
+    before: std::collections::HashSet<PathBuf>,
+    total: u64,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(Ordering::Relaxed) {
+            let downloaded = partial_download_bytes(&dir, &before);
+            if downloaded > 0 {
+                let _ = app.emit(
+                    "youtube:progress",
+                    DownloadProgress {
+                        percent: None,
+                        downloaded,
+                        total,
+                        speed: String::new(),
+                        eta: String::new(),
+                        state: "writing_file".into(),
+                    },
+                );
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    (stop, worker)
+}
+
+fn parse_size_line(line: &str) -> Option<u64> {
+    let mut fields = line.trim().strip_prefix("SIZE|")?.split('|');
+    let exact = fields.next()?.trim().parse::<u64>().ok().filter(|n| *n > 0);
+    let approximate = fields.next()?.trim().parse::<u64>().ok().filter(|n| *n > 0);
+    exact.or(approximate)
+}
+
+/// Consulta o tamanho selecionado antes de iniciar a transferência. O yt-dlp
+/// já soma os formatos de vídeo + áudio em `filesize_approx`, então o watcher
+/// pode transformar os bytes gravados em um percentual realista desde o começo.
+/// A consulta é opcional: se falhar ou exceder o prazo, o download continua e a
+/// interface usa uma barra indeterminada móvel, nunca um falso percentual.
+fn estimate_download_size(
+    yt: &Path,
+    deno: &Path,
+    url: &str,
+    selector: Option<&str>,
+) -> Result<u64, String> {
+    let mut command = Command::new(yt);
+    command
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-colors")
+        .arg("--remote-components")
+        .arg("ejs:github")
+        .arg("--js-runtimes")
+        .arg(format!("deno:{}", deno.display()))
+        .arg("--skip-download")
+        .arg("--print")
+        .arg("SIZE|%(filesize)s|%(filesize_approx)s");
+    if let Some(selector) = selector {
+        command.arg("--format").arg(selector);
+    }
+    command
+        .arg("--")
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not estimate YouTube file size: {e}"))?;
+    DOWNLOAD_PID.store(child.id(), Ordering::SeqCst);
+    let stdout = child.stdout.take().ok_or("Could not read size estimate")?;
+    let reader = std::thread::spawn(move || read_capped_output(stdout, 4096));
+    let deadline = Instant::now() + Duration::from_secs(45);
+    let status = loop {
+        if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
+            let _ = terminate_process_tree(child.id());
+            let _ = child.wait();
+            DOWNLOAD_PID.store(0, Ordering::SeqCst);
+            let _ = reader.join();
+            return Err("Download cancelled by user.".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = terminate_process_tree(child.id());
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    DOWNLOAD_PID.store(0, Ordering::SeqCst);
+    let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    if !status.is_some_and(|status| status.success()) {
+        return Ok(0);
+    }
+    Ok(output.lines().find_map(parse_size_line).unwrap_or(0))
 }
 
 struct DownloadGuard;
@@ -121,6 +269,20 @@ pub struct DownloadProgress {
     pub speed: String,
     pub eta: String,
     pub state: String,
+}
+
+fn emit_download_stage(app: &AppHandle, state: &str) {
+    let _ = app.emit(
+        "youtube:progress",
+        DownloadProgress {
+            percent: None,
+            downloaded: 0,
+            total: 0,
+            speed: String::new(),
+            eta: String::new(),
+            state: state.into(),
+        },
+    );
 }
 
 fn find_exe(name: &str) -> Option<PathBuf> {
@@ -419,11 +581,51 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
 
 fn progress_line(line: &str) -> Option<DownloadProgress> {
     let line = line.trim();
-    let rest = line.strip_prefix("PROGRESS|")?;
-    let mut fields = rest.splitn(5, '|');
+    // Dependendo da versão/logger, yt-dlp pode prefixar a linha com
+    // `[download] `. Procura o marcador em vez de exigir que seja o primeiro
+    // byte; caso contrário o evento nunca chega à interface e ela fica em 0%.
+    let marker = line.find("PROGRESS|")?;
+    let rest = &line[marker + "PROGRESS|".len()..];
+    let mut fields = rest.splitn(6, '|');
     let percent_raw = fields.next().unwrap_or("").trim().trim_end_matches('%');
     let downloaded = fields.next().unwrap_or("").trim().parse().unwrap_or(0);
-    let total = fields.next().unwrap_or("").trim().parse().unwrap_or(0);
+    let exact_total = fields
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0);
+    let estimated_total = fields
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0);
+    let reported_total = if exact_total > 0 {
+        exact_total
+    } else {
+        estimated_total
+    };
+    // Algumas combinações de formato/servidor não informam total_bytes nem
+    // total_bytes_estimate. Quando o yt-dlp já consegue calcular o percentual,
+    // inferimos o tamanho final a partir dos bytes recebidos. Esperamos 1% para
+    // evitar que o arredondamento de 0,1% gere uma estimativa absurda no início.
+    let percent = percent_raw
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && (1.0..=100.0).contains(value));
+    let inferred_total = percent
+        .and_then(|value| {
+            (downloaded > 0)
+                .then(|| (downloaded as f64 / (value / 100.0)) as u64)
+                .filter(|total| *total >= downloaded)
+        })
+        .unwrap_or(0);
+    let total = if reported_total > 0 {
+        reported_total
+    } else {
+        inferred_total
+    };
     let speed = fields.next().unwrap_or("").trim().to_string();
     let eta = fields.next().unwrap_or("").trim().to_string();
     Some(DownloadProgress {
@@ -452,7 +654,9 @@ pub fn download(
     DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
     DOWNLOAD_ACTIVE.store(true, Ordering::SeqCst);
     let _active_guard = DownloadGuard;
+    emit_download_stage(&app, "validating");
     let url = validate_youtube_url(&raw_url)?;
+    emit_download_stage(&app, "checking_tools");
     let yt = find_tool(&app, "yt-dlp.exe").ok_or_else(|| {
         "yt-dlp is not installed. Install the official Windows executable and add it to PATH."
             .to_string()
@@ -491,16 +695,51 @@ pub fn download(
         return Err("FFmpeg is required to convert YouTube audio to MP3. Install FFmpeg and add it to PATH.".into());
     }
 
+    let selector = if mode == "audio" {
+        None
+    } else {
+        let cap = if quality == "best" {
+            None
+        } else {
+            Some(quality)
+        };
+        Some(if ffmpeg.is_some() {
+            match cap {
+                Some(h) => format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]"),
+                None => "bestvideo+bestaudio/best".into(),
+            }
+        } else {
+            match cap {
+                Some(h) => format!("best[height<={h}][ext=mp4]/best[height<={h}]"),
+                None => "best[ext=mp4]/best".into(),
+            }
+        })
+    };
+
+    // O total aproximado vem dos metadados do formato selecionado. Em vídeos
+    // com faixas separadas, yt-dlp já devolve a soma de vídeo e áudio.
+    emit_download_stage(&app, "connecting");
+    let estimated_total = estimate_download_size(&yt, &deno, &url, selector.as_deref())?;
+    if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
+        return Err("Download cancelled by user.".into());
+    }
+
     let mut cmd = Command::new(yt);
     cmd.arg("--no-playlist")
         .arg("--newline")
         .arg("--no-colors")
+        // Substitui caracteres proibidos no Windows (<>:"/\\|?* e controles)
+        // antes de criar o arquivo. Não usar --restrict-filenames: títulos
+        // Unicode continuam preservados.
+        .arg("--windows-filenames")
         .arg("--remote-components").arg("ejs:github")
         .arg("--js-runtimes").arg(format!("deno:{}", deno.display()))
-        .arg("--paths").arg(format!("home={}", dir.display()))
-        .arg("--output").arg("%(title).180B [%(id)s].%(ext)s")
+        .arg("--output").arg(download_output_template(dir))
         .arg("--progress-template")
-        .arg("download:PROGRESS|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes_estimate)s|%(progress._speed_str)s|%(progress._eta_str)s")
+        .arg("download:PROGRESS|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._speed_str)s|%(progress._eta_str)s")
+        .arg("--progress-delta")
+        .arg("0.25")
+        .arg("--print").arg("before_dl:STATUS|downloading")
         .arg("--print").arg("after_move:filepath")
         .arg("--no-warnings");
 
@@ -516,23 +755,9 @@ pub fn download(
             .arg("--audio-quality")
             .arg("0");
     } else {
-        let cap = if quality == "best" {
-            None
-        } else {
-            Some(quality)
-        };
-        let selector = if ffmpeg.is_some() {
-            match cap {
-                Some(h) => format!("bestvideo[height<={h}]+bestaudio/best[height<={h}]"),
-                None => "bestvideo+bestaudio/best".into(),
-            }
-        } else {
-            match cap {
-                Some(h) => format!("best[height<={h}][ext=mp4]/best[height<={h}]"),
-                None => "best[ext=mp4]/best".into(),
-            }
-        };
-        cmd.arg("--format").arg(selector);
+        if let Some(selector) = selector.as_deref() {
+            cmd.arg("--format").arg(selector);
+        }
         if ffmpeg.is_some() {
             cmd.arg("--merge-output-format").arg("mp4");
         }
@@ -544,6 +769,7 @@ pub fn download(
     if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
         return Err("Download cancelled by user.".into());
     }
+    let files_before_download = snapshot_partial_files(dir);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -554,9 +780,17 @@ pub fn download(
         .spawn()
         .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
     DOWNLOAD_PID.store(child.id(), Ordering::SeqCst);
+    let (file_watcher_stop, file_watcher) = start_file_progress_watcher(
+        app.clone(),
+        dir.to_path_buf(),
+        files_before_download,
+        estimated_total,
+    );
     if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
         let _ = terminate_process_tree(child.id());
         let _ = child.wait();
+        file_watcher_stop.store(true, Ordering::Relaxed);
+        let _ = file_watcher.join();
         return Err("Download cancelled by user.".into());
     }
     let stdout_app = app.clone();
@@ -569,6 +803,8 @@ pub fn download(
                 let line = String::from_utf8_lossy(&bytes);
                 if let Some(progress) = progress_line(&line) {
                     let _ = stdout_app.emit("youtube:progress", progress);
+                } else if line.trim().contains("STATUS|downloading") {
+                    emit_download_stage(&stdout_app, "downloading");
                 } else if !line.trim().is_empty() {
                     let line = line.trim().to_string();
                     captured_bytes = captured_bytes.saturating_add(line.len());
@@ -600,6 +836,9 @@ pub fn download(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
+    file_watcher_stop.store(true, Ordering::Relaxed);
+    let _ = file_watcher.join();
+    emit_download_stage(&app, "processing");
     let stdout = stdout_reader
         .map(|reader| reader.join().unwrap_or_default())
         .unwrap_or_default();
@@ -643,12 +882,15 @@ pub fn download(
         .unwrap_or(folder.as_str())
         .trim()
         .to_string();
+    let final_size = std::fs::metadata(&result)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
     let _ = app.emit(
         "youtube:progress",
         DownloadProgress {
             percent: Some(100.0),
-            downloaded: 0,
-            total: 0,
+            downloaded: final_size,
+            total: final_size,
             speed: String::new(),
             eta: String::new(),
             state: "finished".into(),
@@ -691,11 +933,69 @@ mod tests {
 
     #[test]
     fn interpreta_progresso() {
-        let p = progress_line("PROGRESS| 42.5%|425|1000|1.2MiB/s|00:10").unwrap();
+        let p = progress_line("PROGRESS| 42.5%|425|1000|1000|1.2MiB/s|00:10").unwrap();
         assert_eq!(p.percent, Some(42.5));
         assert_eq!(p.downloaded, 425);
         assert_eq!(p.total, 1000);
         assert_eq!(p.eta, "00:10");
+    }
+
+    #[test]
+    fn interpreta_progresso_com_prefixo_do_logger() {
+        let p = progress_line("[download] PROGRESS| 37.0%|38797312|NA|104857600|2.4MiB/s|00:28")
+            .unwrap();
+        assert_eq!(p.percent, Some(37.0));
+        assert_eq!(p.downloaded, 38_797_312);
+        assert_eq!(p.total, 104_857_600);
+        assert_eq!(p.speed, "2.4MiB/s");
+        assert_eq!(p.eta, "00:28");
+    }
+
+    #[test]
+    fn estima_tamanho_por_linha_de_metadados_do_ytdlp() {
+        assert_eq!(parse_size_line("SIZE|NA|786878705"), Some(786_878_705));
+        assert_eq!(parse_size_line("SIZE|123456|786878705"), Some(123_456));
+        assert_eq!(parse_size_line("SIZE|NA|NA"), None);
+        assert_eq!(parse_size_line("outra linha"), None);
+    }
+
+    #[test]
+    fn estima_tamanho_final_quando_o_ytdlp_nao_informa_total() {
+        let p = progress_line("PROGRESS| 20.0%|2097152|NA|NA|1.0MiB/s|00:08").unwrap();
+        assert_eq!(p.downloaded, 2_097_152);
+        assert_eq!(p.percent, Some(20.0));
+        assert_eq!(p.total, 10_485_760);
+    }
+
+    #[test]
+    fn nao_infere_tamanho_com_percentual_arredondado_proximo_de_zero() {
+        let p = progress_line("PROGRESS| 0.1%|1000|NA|NA|1.0MiB/s|00:08").unwrap();
+        assert_eq!(p.total, 0);
+    }
+
+    #[test]
+    fn template_de_saida_usa_a_pasta_escolhida_de_forma_absoluta() {
+        let dir = Path::new(r"C:\Users\Lugia\Downloads");
+        assert_eq!(
+            download_output_template(dir),
+            PathBuf::from(r"C:\Users\Lugia\Downloads\%(title).180B [%(id)s].%(ext)s")
+        );
+    }
+
+    #[test]
+    fn observa_bytes_dos_arquivos_parciais_criados_no_download_atual() {
+        let dir = std::env::temp_dir().join(format!("rayclip-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let antigo = dir.join("outro-download.mp4.part");
+        std::fs::write(&antigo, [0_u8; 100]).unwrap();
+        let before = snapshot_partial_files(&dir);
+        let video = dir.join("video.mp4.part");
+        let audio = dir.join("audio.webm.part");
+        std::fs::write(&video, [0_u8; 700]).unwrap();
+        std::fs::write(&audio, [0_u8; 300]).unwrap();
+        assert_eq!(partial_download_bytes(&dir, &before), 1_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

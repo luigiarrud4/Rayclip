@@ -4,6 +4,14 @@ import * as api from "../api";
 import type { T } from "../lib/i18n";
 import { FileIcon } from "../lib/icons";
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / 1024 ** index;
+  return `${value.toLocaleString(undefined, { maximumFractionDigits: index === 0 ? 0 : 1 })} ${units[index]}`;
+}
+
 export function YoutubeDownloadDialog({
   initialUrl = "",
   onClose,
@@ -21,10 +29,17 @@ export function YoutubeDownloadDialog({
   const [folder, setFolder] = useState("");
   const [tools, setTools] = useState<api.YoutubeToolStatus | null>(null);
   const [progress, setProgress] = useState<api.YoutubeProgress | null>(null);
+  const [phaseTick, setPhaseTick] = useState(0);
   const [busy, setBusy] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!busy) { setPhaseTick(0); return; }
+    const timer = window.setInterval(() => setPhaseTick((value) => value + 1), 1800);
+    return () => window.clearInterval(timer);
+  }, [busy]);
 
   useEffect(() => {
     let active = true;
@@ -38,7 +53,24 @@ export function YoutubeDownloadDialog({
       })
       .catch((e) => { if (active) setError(e instanceof Error ? e.message : String(e)); });
     void listen<api.YoutubeProgress>("youtube:progress", (event) => {
-      if (active) setProgress(event.payload);
+      if (active) setProgress((previous) => {
+        const next = event.payload;
+        if (!previous || next.state === "finished" || next.state === "error" || next.state === "cancelled") return next;
+        // O observador de disco e o hook do yt-dlp são fontes complementares.
+        // Não deixe uma atualização de uma fonte zerar os bytes/tamanho da outra.
+        return {
+          ...previous,
+          ...next,
+          downloaded: Math.max(previous.downloaded, next.downloaded),
+          total: next.total > 0 ? next.total : previous.total,
+          // O percentual do yt-dlp pode ficar congelado no último bloco de
+          // rede enquanto o arquivo parcial continua sendo gravado. Nessa
+          // fase, use os bytes observados no disco contra o total estimado.
+          percent: next.state === "writing_file" ? null : next.percent ?? previous.percent,
+          speed: next.speed || previous.speed,
+          eta: next.eta || previous.eta,
+        };
+      });
     }).then((stop) => {
       if (active) unlisten = stop;
       else stop();
@@ -82,7 +114,7 @@ export function YoutubeDownloadDialog({
     if (!url.trim() || !folder || busy) return;
     setBusy(true);
     setError(null);
-    setProgress({ percent: 0, downloaded: 0, total: 0, speed: "", eta: "", state: "starting" });
+    setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "starting" });
     try {
       const path = await api.youtubeDownload(url.trim(), mode, quality, folder);
       onDone(t("YouTube download finished: {path}", { path }), "ok");
@@ -115,9 +147,46 @@ export function YoutubeDownloadDialog({
     }
   };
 
-  const pct = progress?.percent == null ? null : Math.max(0, Math.min(100, progress.percent));
+  const pct = progress?.state !== "writing_file" && progress?.percent != null
+    ? Math.max(0, Math.min(100, progress.percent))
+    : progress && progress.total > 0
+      ? Math.max(0, Math.min(100, (progress.downloaded / progress.total) * 100))
+      : null;
+  const bytesLabel = progress
+    ? progress.total > 0
+      ? `${formatBytes(progress.downloaded)} / ${formatBytes(progress.total)}`
+      : progress.downloaded > 0
+        ? t("Downloaded {size}", { size: formatBytes(progress.downloaded) })
+        : busy
+          ? t("Waiting for download data…")
+          : ""
+    : "";
   const needsFfmpeg = mode === "audio" || quality === "best";
   const missingRequiredTools = !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg);
+  const preparationMessages = [
+    t("Contacting YouTube…"),
+    t("Reading video information…"),
+    t("Checking available formats…"),
+    t("Preparing the download…"),
+  ];
+  const phaseMessage = progress?.state === "validating" ? t("Validating the link…")
+    : progress?.state === "checking_tools" ? t("Checking download tools…")
+      : progress?.state === "connecting" ? preparationMessages[phaseTick % preparationMessages.length]
+        : progress?.state === "downloading" ? t("Receiving video data…")
+          : progress?.state === "writing_file" ? t("Writing downloaded data to disk…")
+            : progress?.state === "processing" ? t("Finishing and preparing the file…")
+              : progress?.state === "finished" ? t("File saved successfully")
+                : progress?.state === "cancelled" ? t("Download cancelled")
+                  : progress?.state === "error" ? t("Download encountered an error") : "";
+  const phaseLabel = progress?.state === "validating" ? t("Validating…")
+    : progress?.state === "checking_tools" ? t("Checking tools…")
+      : progress?.state === "connecting" ? t("Preparing…")
+        : progress?.state === "downloading" ? t("Downloading…")
+          : progress?.state === "writing_file" ? t("Writing file to disk…")
+            : progress?.state === "processing" ? t("Processing…")
+              : progress?.state === "finished" ? t("Finished")
+                : progress?.state === "cancelled" ? t("Cancelled")
+                  : installing ? t("Installing dependencies…") : busy ? t("Downloading…") : t("Ready");
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && !installing && onClose()}>
@@ -174,9 +243,10 @@ export function YoutubeDownloadDialog({
         )}
 
         {progress && <div className="yt-progress">
-          <div className="yt-progress-meta"><span>{progress.state === "finished" ? t("Finished") : progress.state === "cancelled" ? t("Cancelled") : installing ? t("Installing dependencies…") : busy ? t("Downloading…") : t("Ready")}</span><span>{pct == null ? "" : `${pct.toFixed(1)}%`}</span></div>
-          <div className="yt-progress-track"><div style={{ width: `${pct ?? 0}%` }} /></div>
-          <div className="yt-progress-foot">{progress.speed}{progress.eta ? ` · ${t("ETA {time}", { time: progress.eta })}` : ""}</div>
+          <div className="yt-progress-meta"><span>{phaseLabel}</span><span>{pct == null ? (busy ? "•••" : "") : `${pct.toFixed(1)}%`}</span></div>
+          <div className={`yt-progress-track yt-progress-${progress.state}`}><div className={pct == null && busy ? "yt-progress-indeterminate" : ""} style={{ width: pct == null ? (busy ? "32%" : "0%") : `${pct}%` }} /></div>
+          {busy && phaseMessage && <div className="yt-progress-status" key={`${progress.state}-${phaseTick % 4}`}>{phaseMessage}</div>}
+          <div className="yt-progress-foot"><span>{bytesLabel}</span><span>{[progress.speed, progress.eta ? t("ETA {time}", { time: progress.eta }) : ""].filter(Boolean).join(" · ")}</span></div>
         </div>}
 
         {error && <div className="yt-error">{error}</div>}

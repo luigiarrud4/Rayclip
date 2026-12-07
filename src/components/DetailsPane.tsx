@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Entry } from "../lib/types";
 import { entryOcrText, entryText, linkWebMeta, ocrDisponivel } from "../api";
 import { displayTitle, fileUrl, formatBytes, mediaUrl, shortPath, youtubeEmbed, youtubeId } from "../lib/format";
@@ -71,6 +71,11 @@ export function DetailsPane({
   // buscamos o texto integral da entrada selecionada.
   const [fullText, setFullText] = useState<string | null>(null);
   const [fullOcrText, setFullOcrText] = useState<string | null>(null);
+  const [textSearchOpen, setTextSearchOpen] = useState(false);
+  const [textSearchQuery, setTextSearchQuery] = useState("");
+  const [textSearchIndex, setTextSearchIndex] = useState(0);
+  const textSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const textPreviewRef = useRef<HTMLPreElement | null>(null);
   // Capa do link: se o arquivo sumiu (cache limpo, banco restaurado), a imagem
   // quebra e a prévia fica vazia — aí entra o bloco com o ícone do site.
   const [coverOk, setCoverOk] = useState(true);
@@ -150,6 +155,55 @@ export function DetailsPane({
   }, [zoomArmed, onZoomArmedChange]);
   const entryId = entry?.id ?? null;
   const entryKind = entry?.kind;
+  const isTextEntry = selection.length <= 1 && ["text", "email"].includes(entryKind ?? "");
+  const text = fullText ?? entry?.text ?? "";
+  useEffect(() => {
+    setTextSearchOpen(false);
+    setTextSearchQuery("");
+    setTextSearchIndex(0);
+  }, [entryId]);
+  const textMatches = useMemo(() => {
+    const needle = textSearchQuery.trim().toLocaleLowerCase();
+    if (!needle) return [];
+    const haystack = text.toLocaleLowerCase();
+    const found: number[] = [];
+    let from = 0;
+    while (found.length < 2000) {
+      const at = haystack.indexOf(needle, from);
+      if (at < 0) break;
+      found.push(at);
+      from = at + Math.max(needle.length, 1);
+    }
+    return found;
+  }, [text, textSearchQuery]);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && isTextEntry) {
+        event.preventDefault();
+        event.stopPropagation();
+        setTextSearchOpen(true);
+        return;
+      }
+      if (event.key === "Escape" && textSearchOpen) {
+        event.preventDefault();
+        setTextSearchOpen(false);
+        setTextSearchQuery("");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isTextEntry, textSearchOpen]);
+  useEffect(() => {
+    if (textSearchOpen) {
+      textSearchInputRef.current?.focus();
+      textSearchInputRef.current?.select();
+    }
+  }, [textSearchOpen]);
+  useEffect(() => {
+    if (!textSearchOpen || !textMatches.length) return;
+    const active = textPreviewRef.current?.querySelector<HTMLElement>(`[data-text-match="${textSearchIndex}"]`);
+    active?.scrollIntoView({ block: "center", behavior: "auto" });
+  }, [textSearchOpen, textMatches, textSearchIndex]);
   useEffect(() => {
     setFullText(null);
     // Só estes tipos podem ter texto longo que a lista truncou. Pedir o texto
@@ -233,7 +287,27 @@ export function DetailsPane({
     (entry.kind === "video" || entry.kind === "audio") &&
     entry.paths.length > 0 &&
     MIDIA.test(entry.paths[0]);
-  const text = fullText ?? entry.text ?? "";
+  const moveTextMatch = (direction: number) => {
+    if (!textMatches.length) return;
+    setTextSearchIndex((current) => (current + direction + textMatches.length) % textMatches.length);
+  };
+  const highlightedText = (() => {
+    if (!textMatches.length) return text;
+    const needleLength = textSearchQuery.trim().length;
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    textMatches.forEach((at, index) => {
+      if (at > cursor) parts.push(text.slice(cursor, at));
+      parts.push(
+        <mark key={at} data-text-match={index} className={index === textSearchIndex ? "text-match-active" : "text-match"}>
+          {text.slice(at, at + needleLength)}
+        </mark>
+      );
+      cursor = at + needleLength;
+    });
+    if (cursor < text.length) parts.push(text.slice(cursor));
+    return parts;
+  })();
   const color = entry.kind === "color" ? entry.text?.trim() ?? "" : "";
 
   return (
@@ -408,7 +482,26 @@ export function DetailsPane({
 
       {isText && entry.kind !== "link" && text && (
         <div className="preview">
-          <pre className="preview-text">{text}</pre>
+          {textSearchOpen && (
+            <div className="text-search-bar">
+              <input
+                ref={textSearchInputRef}
+                value={textSearchQuery}
+                onChange={(event) => { setTextSearchQuery(event.target.value); setTextSearchIndex(0); }}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") { event.preventDefault(); moveTextMatch(event.shiftKey ? -1 : 1); }
+                  if (event.key === "Escape") { event.preventDefault(); setTextSearchOpen(false); setTextSearchQuery(""); }
+                }}
+                placeholder={t("Find in text…")}
+                aria-label={t("Find in text…")}
+              />
+              <span className="text-search-count">{!textSearchQuery.trim() ? "" : textMatches.length ? `${textSearchIndex + 1} / ${textMatches.length}${textMatches.length === 2000 ? "+" : ""}` : t("No matches")}</span>
+              <button type="button" title={t("Previous match")} onClick={() => moveTextMatch(-1)} disabled={!textMatches.length}>↑</button>
+              <button type="button" title={t("Next match")} onClick={() => moveTextMatch(1)} disabled={!textMatches.length}>↓</button>
+              <button type="button" title={t("Close")} onClick={() => { setTextSearchOpen(false); setTextSearchQuery(""); }}>×</button>
+            </div>
+          )}
+          <pre className="preview-text" ref={textPreviewRef}>{highlightedText}</pre>
         </div>
       )}
 

@@ -41,13 +41,35 @@ pub struct AppState {
     pub settings_page_open: std::sync::atomic::AtomicBool,
 }
 
-/// Marca `dialog_open` e solta ao sair do escopo (mesmo com erro).
-struct DialogGuard(AppHandle);
+/// Padrão obrigatório para diálogos nativos: a janela principal é escondida
+/// e o seletor roda em processo auxiliar, sem HWND owner. Isso evita que a
+/// janela TOPMOST/WebView2 dispute ativação com o diálogo do Shell. O guard
+/// restaura a janela mesmo em cancelamento ou erro.
+struct DialogGuard {
+    app: AppHandle,
+}
+impl DialogGuard {
+    fn new(app: AppHandle) -> Self {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.dialog_open.store(true, Ordering::SeqCst);
+        }
+        let hwnd = main_hwnd(&app);
+        // O seletor agora roda em OUTRO processo e sem HWND owner. Esconder
+        // completamente o popover evita duas janelas ativas/realçadas e
+        // elimina a disputa de foco entre o WebView2 e o diálogo do Shell.
+        set_shown(false);
+        win32::hide_now(hwnd);
+        Self { app }
+    }
+}
 impl Drop for DialogGuard {
     fn drop(&mut self) {
-        if let Some(state) = self.0.try_state::<AppState>() {
+        if let Some(state) = self.app.try_state::<AppState>() {
             state.dialog_open.store(false, Ordering::SeqCst);
         }
+        // Reabre o Rayclip somente depois que o processo do diálogo terminou.
+        // `show_window` restaura os estilos, TOPMOST e foco pelo caminho normal.
+        show_window(&self.app);
     }
 }
 
@@ -894,7 +916,15 @@ async fn drag_images(
 #[tauri::command]
 fn drag_end(app: AppHandle) {
     // Restaura a política normal antes de liberar a proteção contra hide.
-    win32::set_topmost(main_hwnd(&app), true);
+    // Um diálogo nativo pode ter sido aberto enquanto o arrasto terminava.
+    // Nesse caso, não devolva TOPMOST à janela dona: isso rouba a prioridade
+    // visual do seletor modal e recria a disputa de foco.
+    let dialog_open = app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.dialog_open.load(Ordering::SeqCst));
+    if !dialog_open {
+        win32::set_topmost(main_hwnd(&app), true);
+    }
     ARRASTANDO.store(false, Ordering::SeqCst);
 }
 
@@ -2932,21 +2962,69 @@ fn image_bytes_of(state: &AppState, id: &str) -> Result<(Vec<u8>, bool), String>
     Ok((bytes, is_gif))
 }
 
-/// Executa os diálogos COM no thread principal do Tauri. O processamento que
-/// vem depois (descriptografia, encode e I/O) pode ir para uma blocking thread.
-async fn dialog_on_main_thread<F>(app: AppHandle, dialog: F) -> Result<Option<String>, String>
-where
-    F: FnOnce() -> Option<String> + Send + 'static,
-{
-    let (tx, rx) = std::sync::mpsc::channel();
-    app.run_on_main_thread(move || {
-        let _ = tx.send(dialog());
+/// Executa o seletor do Windows em uma instância auxiliar do próprio exe.
+/// O processo auxiliar não inicializa Tauri/WebView2 e abre o IFileDialog sem
+/// owner HWND. Isso separa completamente o ciclo de foco do popover principal.
+async fn dialog_in_helper(args: Vec<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::{Command, Stdio};
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let output = command
+            .output()
+            .map_err(|e| format!("Could not open Windows file dialog: {e}"))?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if detail.is_empty() {
+                format!("Windows file dialog helper exited with {}", output.status)
+            } else {
+                detail
+            });
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!path.is_empty()).then_some(path))
     })
-    .map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || rx.recv())
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Ponto de entrada do processo auxiliar, chamado em `main.rs` antes do Tauri.
+/// Argumentos são separados pelo SO (sem shell), preservando espaços/Unicode.
+pub fn run_dialog_helper() -> bool {
+    let mut args = std::env::args().skip(1);
+    let Some(mode) = args.next() else {
+        return false;
+    };
+    let result = match mode.as_str() {
+        "--rayclip-dialog-save" => {
+            let name = args.next().unwrap_or_default();
+            let ext = args.next().unwrap_or_default();
+            let title = args.next().unwrap_or_else(|| "Save as".into());
+            win32::save_dialog(&name, &ext, &title, 0)
+        }
+        "--rayclip-dialog-folder" => {
+            let title = args.next().unwrap_or_else(|| "Choose a folder".into());
+            win32::pick_folder(&title, 0)
+        }
+        _ => return false,
+    };
+    if let Some(path) = result {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{path}");
+        let _ = stdout.flush();
+    }
+    true
 }
 
 fn encode_image(bytes: &[u8], is_gif: bool, path: &str, ext: &str) -> Result<(), String> {
@@ -3016,15 +3094,13 @@ async fn save_entry_as(
     }
     let default_name = format!("{}.{ext}", file_stem(&entry, 1));
 
-    app.state::<AppState>()
-        .dialog_open
-        .store(true, Ordering::SeqCst);
-    let _guard = DialogGuard(app.clone());
-    let nome_dialogo = default_name.clone();
-    let ext_dialogo = ext.clone();
-    let Some(path) = dialog_on_main_thread(app.clone(), move || {
-        win32::save_dialog(&nome_dialogo, &ext_dialogo, "Save as")
-    })
+    let _guard = DialogGuard::new(app.clone());
+    let Some(path) = dialog_in_helper(vec![
+        "--rayclip-dialog-save".into(),
+        default_name.clone(),
+        ext.clone(),
+        "Save as".into(),
+    ])
     .await?
     else {
         return Ok(None);
@@ -3090,16 +3166,13 @@ async fn save_image_as(
     let default_name = format!("Rayclip {}.{ext}", chrono_label());
 
     // Enquanto o diálogo nativo estiver aberto nada pode esconder a janela.
-    app.state::<AppState>()
-        .dialog_open
-        .store(true, Ordering::SeqCst);
-    let _guard = DialogGuard(app.clone());
-    let titulo = String::from("Save image as");
-    let ext_dialogo = String::from(ext);
-    let nome_dialogo = default_name.clone();
-    let Some(path) = dialog_on_main_thread(app.clone(), move || {
-        win32::save_dialog(&nome_dialogo, &ext_dialogo, &titulo)
-    })
+    let _guard = DialogGuard::new(app.clone());
+    let Some(path) = dialog_in_helper(vec![
+        "--rayclip-dialog-save".into(),
+        default_name.clone(),
+        ext.to_string(),
+        "Save image as".into(),
+    ])
     .await?
     else {
         return Ok(None); // usuário cancelou
@@ -3413,13 +3486,11 @@ async fn save_many(app: AppHandle, items: Vec<SaveItem>) -> Result<Option<Vec<St
         return Err("nothing selected".into());
     }
     // Mantém a janela viva enquanto o seletor de pasta estiver aberto.
-    app.state::<AppState>()
-        .dialog_open
-        .store(true, Ordering::SeqCst);
-    let _guard = DialogGuard(app.clone());
-    let Some(dir) = dialog_on_main_thread(app.clone(), || {
-        win32::pick_folder("Choose a folder for the selected items")
-    })
+    let _guard = DialogGuard::new(app.clone());
+    let Some(dir) = dialog_in_helper(vec![
+        "--rayclip-dialog-folder".into(),
+        "Choose a folder for the selected items".into(),
+    ])
     .await?
     else {
         log("save_many: cancelado pelo usuário");
@@ -3816,18 +3887,11 @@ async fn reveal_path(path: String) -> Result<(), String> {
     // `exists()` pode bloquear por bastante tempo em caminhos UNC/offline.
     // Não execute sequer a verificação de existência no executor da UI.
     tauri::async_runtime::spawn_blocking(move || {
-        use std::os::windows::process::CommandExt;
         if !std::path::Path::new(&path).exists() {
             log(&format!("reveal_path: nao existe: {path}"));
             return Ok(());
         }
-        std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(&path)
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        win32::reveal_in_explorer(&path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4127,13 +4191,11 @@ async fn youtube_install_tools(
 
 #[tauri::command]
 async fn youtube_pick_folder(app: AppHandle) -> Result<Option<String>, String> {
-    app.state::<AppState>()
-        .dialog_open
-        .store(true, Ordering::SeqCst);
-    let guard = DialogGuard(app.clone());
-    let folder = dialog_on_main_thread(app, || {
-        win32::pick_folder("Choose a folder for YouTube downloads")
-    })
+    let guard = DialogGuard::new(app.clone());
+    let folder = dialog_in_helper(vec![
+        "--rayclip-dialog-folder".into(),
+        "Choose a folder for YouTube downloads".into(),
+    ])
     .await?;
     drop(guard);
     Ok(folder)
@@ -4266,6 +4328,17 @@ pub fn log(msg: &str) {
 }
 
 fn show_window(app: &AppHandle) {
+    // Atalhos globais, tray e pedidos de segunda instância podem chegar
+    // enquanto o IFileDialog está aberto. Reexibir a janela aqui chama
+    // set_always_on_top/force_foreground e disputa ativação com o diálogo
+    // modal, mesmo que o DialogGuard já a tenha rebaixado.
+    if app
+        .try_state::<AppState>()
+        .is_some_and(|s| s.dialog_open.load(Ordering::SeqCst))
+    {
+        log("show_window ignorado: diálogo nativo aberto");
+        return;
+    }
     let hwnd = win32::foreground_window();
     if let Some(state) = app.try_state::<AppState>() {
         // Only remember windows from other processes as paste target.

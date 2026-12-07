@@ -88,6 +88,10 @@ export default function App() {
   /** Release mais nova encontrada (aviso no rodapé + seção Updates). */
   const [release, setRelease] = useState<UpdateInfo | null>(null);
   const [saveManyOpen, setSaveManyOpen] = useState(false);
+  // Diálogos nativos do Windows não desmontam o WebView. Suspenda as prévias
+  // enquanto eles estão abertos para não continuar decodificando GIFs/vídeos
+  // atrás do seletor de arquivos.
+  const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [youtubeDownloadOpen, setYoutubeDownloadOpen] = useState(false);
   // Visualizador grande da imagem selecionada (Espaço / clique na prévia).
   const [viewerEntry, setViewerEntry] = useState<Entry | null>(null);
@@ -616,7 +620,10 @@ export default function App() {
       }
       setFmtOpen(false);
       setPanelOpen(false);
+      setSaveDialogOpen(true);
       try {
+        // Deixe o React desmontar players/GIFs antes de o Shell abrir o diálogo.
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
         const path = await api.saveEntryAs(selected.id, format);
         if (path) {
           report("ok", t("Saved to {name}", { name: path.split("\\").pop() ?? "" }));
@@ -628,6 +635,8 @@ export default function App() {
           "err",
           t("Save failed — {msg}", { msg: e instanceof Error ? e.message : String(e) })
         );
+      } finally {
+        setSaveDialogOpen(false);
       }
     },
     [selected?.id, report, t]
@@ -1648,7 +1657,7 @@ export default function App() {
           entries={visible}
           zoomArmed={zoomArmed}
           onZoomArmedChange={setZoomArmed}
-          suspendMedia={!!viewerEntry}
+          suspendMedia={!!viewerEntry || saveDialogOpen || saveManyOpen || youtubeDownloadOpen}
           onOpenImage={(e) => {
             setZoomArmed(false);
             setViewerEntry(e);

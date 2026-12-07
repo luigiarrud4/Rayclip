@@ -197,6 +197,9 @@ export function SaveManyDialog({
     setError(null);
     const items: SaveItem[] = rows.map((r) => ({ id: r.entry.id, format: r.ext }));
     try {
+      // Confirma que o poster animado e o zoom foram desmontados antes do
+      // seletor nativo de pasta aparecer.
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
       const written = await api.saveMany(items);
       if (!written) {
         onDone(t("Save cancelled"));
@@ -324,17 +327,21 @@ export function SaveManyDialog({
           </div>
 
           <aside className="sm-preview" aria-label={t("Preview")}>
-            {previewEntry && peekKind(previewEntry) ? (
+            {previewEntry && peekKind(previewEntry) && !busy ? (
               <>
                 <div className="sm-preview-head">{label(previewEntry, 60)}</div>
                 <div className="sm-preview-stage">
                   {peekKind(previewEntry) === "image" ? (
-                    <img
-                      className="sm-preview-img"
-                      src={mediaUrl("img", previewEntry.id, previewEntry.createdAt)}
-                      alt=""
-                      draggable={false}
-                    />
+                    <>
+                      {/* Poster estático de 64 px; a imagem original/GIF só é
+                          decodificada no Quick Look, quando pedida explicitamente. */}
+                      <img
+                        className="sm-preview-img"
+                        src={mediaUrl("thumb", previewEntry.id, previewEntry.createdAt)}
+                        alt=""
+                        draggable={false}
+                      />
+                    </>
                   ) : (
                     <pre className="sm-preview-text">{peekText(previewEntry)}</pre>
                   )}
@@ -355,7 +362,7 @@ export function SaveManyDialog({
                 </div>
               </>
             ) : (
-              <div className="sm-preview-empty">{t("No preview")}</div>
+              <div className="sm-preview-empty">{busy ? t("Saving…") : t("No preview")}</div>
             )}
           </aside>
         </div>
@@ -377,7 +384,7 @@ export function SaveManyDialog({
           </button>
         </div>
 
-        {zoom && previewEntry && peekKind(previewEntry) && (
+        {zoom && !busy && previewEntry && peekKind(previewEntry) && (
           <div
             className="sm-zoom"
             onClick={(e) => e.target === e.currentTarget && setZoom(false)}

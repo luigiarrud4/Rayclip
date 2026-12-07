@@ -501,6 +501,58 @@ pub fn shell_open(target: &str) -> bool {
     }
 }
 
+/// Abre o Explorer na pasta do item e seleciona o próprio item sem iniciar
+/// `explorer.exe` manualmente. O Shell reutiliza a instância existente quando
+/// possível, evitando um processo de inicialização por chamada.
+pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{
+        Common::ITEMIDLIST, ILClone, ILFindLastID, ILFree, ILRemoveLastID,
+        SHOpenFolderAndSelectItems, SHParseDisplayName,
+    };
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if com.is_err() {
+            return Err(format!("COM initialization failed: {com:?}"));
+        }
+
+        let mut item: *mut ITEMIDLIST = std::ptr::null_mut();
+        let parsed = SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut item, 0, None);
+        if let Err(error) = parsed {
+            CoUninitialize();
+            return Err(error.to_string());
+        }
+        if item.is_null() {
+            CoUninitialize();
+            return Err("Shell returned an empty item path".into());
+        }
+
+        let child = ILFindLastID(item);
+        let parent = ILClone(item);
+        if parent.is_null() {
+            ILFree(Some(item));
+            CoUninitialize();
+            return Err("Could not clone the parent folder path".into());
+        }
+        if !ILRemoveLastID(Some(parent)).as_bool() {
+            ILFree(Some(parent));
+            ILFree(Some(item));
+            CoUninitialize();
+            return Err("Could not resolve the parent folder".into());
+        }
+
+        let selected = [child as *const ITEMIDLIST];
+        let result = SHOpenFolderAndSelectItems(parent, Some(&selected), 0);
+        ILFree(Some(parent));
+        ILFree(Some(item));
+        CoUninitialize();
+        result.map_err(|error| error.to_string())
+    }
+}
+
 /// Esconde a janela **agora**, sem passar pelo event loop do Tauri.
 /// `WebviewWindow::hide()` despacha para a thread principal; quando ela está
 /// ocupada (pintando a janela que acabou de abrir) o hide atrasa centenas de
@@ -1481,7 +1533,12 @@ pub fn clipboard_owner_process() -> Option<String> {
 
 /// Diálogo "Salvar como" do Windows (IFileSaveDialog). Devolve o caminho
 /// escolhido ou None se o usuário cancelar.
-pub fn save_dialog(default_name: &str, ext: &str, title: &str) -> Option<String> {
+pub fn save_dialog(
+    default_name: &str,
+    ext: &str,
+    title: &str,
+    owner_hwnd: isize,
+) -> Option<String> {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -1539,14 +1596,17 @@ pub fn save_dialog(default_name: &str, ext: &str, title: &str) -> Option<String>
             let mut opts = dialog.GetOptions().unwrap_or_default();
             opts.0 |= FOS_FORCEFILESYSTEM.0 | FOS_OVERWRITEPROMPT.0 | FOS_PATHMUSTEXIST.0;
             let _ = dialog.SetOptions(opts);
-            if dialog.Show(None).is_err() {
+            let owner = (owner_hwnd != 0).then_some(windows::Win32::Foundation::HWND(
+                owner_hwnd as *mut core::ffi::c_void,
+            ));
+            if dialog.Show(owner).is_err() {
                 return None; // cancelado
             }
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = raw.to_string().ok()?;
+            let path = raw.to_string();
             CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
-            Some(path)
+            Some(path.ok()?)
         })();
 
         if owns_com {
@@ -1557,14 +1617,15 @@ pub fn save_dialog(default_name: &str, ext: &str, title: &str) -> Option<String>
 }
 
 /// Diálogo para escolher **uma pasta** (IFileOpenDialog + FOS_PICKFOLDERS).
-pub fn pick_folder(title: &str) -> Option<String> {
+pub fn pick_folder(title: &str, owner_hwnd: isize) -> Option<String> {
     use windows::core::HSTRING;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
     };
 
     unsafe {
@@ -1574,17 +1635,22 @@ pub fn pick_folder(title: &str) -> Option<String> {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let _ = dialog.SetTitle(&HSTRING::from(title));
-            let _ = dialog.SetOptions(windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS(
-                FOS_PICKFOLDERS.0 | FOS_FORCEFILESYSTEM.0,
+            // Preserve as opções padrão do Shell; SetOptions substitui o
+            // conjunto inteiro, não acrescenta flags.
+            let mut opts = dialog.GetOptions().unwrap_or_default();
+            opts.0 |= FOS_PICKFOLDERS.0 | FOS_FORCEFILESYSTEM.0 | FOS_PATHMUSTEXIST.0;
+            let _ = dialog.SetOptions(opts);
+            let owner = (owner_hwnd != 0).then_some(windows::Win32::Foundation::HWND(
+                owner_hwnd as *mut core::ffi::c_void,
             ));
-            if dialog.Show(None).is_err() {
+            if dialog.Show(owner).is_err() {
                 return None; // cancelado
             }
             let item = dialog.GetResult().ok()?;
             let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let path = raw.to_string().ok()?;
+            let path = raw.to_string();
             CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
-            Some(path)
+            Some(path.ok()?)
         })();
         if owns_com {
             CoUninitialize();

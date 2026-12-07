@@ -22,6 +22,9 @@ again whenever you need it.
 >
 > **Auditoria técnica e histórico de correções (30/11/2026):**
 > [`docs/AUDITORIA_TECNICA_E_HISTORICO_2026-11-30.md`](docs/AUDITORIA_TECNICA_E_HISTORICO_2026-11-30.md) — inventário funcional, causas, correções, testes executados, hash da build instalada e roteiro para retomar sem repetir verificações.
+>
+> **Padrão de diálogos nativos do Windows (06/12/2026):**
+> [`docs/ARQUITETURA_DIALOGOS_WINDOWS.md`](docs/ARQUITETURA_DIALOGOS_WINDOWS.md) — processo auxiliar isolado, janela principal oculta, owner nulo, restauração e invariantes para futuras alterações.
 
 ## 1. Engenharia reversa — Raycast para Windows (2.13.1)
 

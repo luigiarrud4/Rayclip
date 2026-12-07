@@ -102,6 +102,12 @@ fn ensure_dev_server() -> bool {
 }
 
 fn main() {
+    // Os diálogos são executados numa instância auxiliar do mesmo binário.
+    // Ela não deve inicializar Tauri, WebView2, banco nem single-instance.
+    if rayclip_lib::run_dialog_helper() {
+        return;
+    }
+
     #[cfg(all(debug_assertions, windows))]
     if !ensure_dev_server() {
         return;
