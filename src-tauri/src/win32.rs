@@ -1879,13 +1879,17 @@ pub fn hwnd_is_transient(h: isize) -> bool {
 }
 
 static CLIP_CB: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+static CLIP_LISTENER_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn clipboard_listener_ready() -> bool {
+    CLIP_LISTENER_READY.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 /// `WM_CLIPBOARDUPDATE`: o Windows avisa quando o clipboard muda (sem polling).
-/// O callback roda na thread da janela de mensagens e deve apenas sinalizar.
-/// Importante: a mensagem não contém um snapshot do conteúdo. Se outro app
-/// substituir o clipboard antes de `capture_cycle` ler os bytes, o conteúdo
-/// anterior já não pode ser recuperado; não prometa captura de cada cópia em
-/// rajadas sem capturar o payload dentro desta janela de notificação.
+/// O callback roda na thread dedicada da janela de mensagens e deve copiar o
+/// payload antes de devolver o controle. Decodificação/persistência ficam fora.
+/// A janela principal do Tauri/WebView2 continua livre.
 pub fn on_clipboard_change<F: Fn() + Send + Sync + 'static>(f: F) {
     let _ = CLIP_CB.set(Box::new(f));
     std::thread::spawn(|| unsafe {
@@ -1929,6 +1933,7 @@ pub fn on_clipboard_change<F: Fn() + Send + Sync + 'static>(f: F) {
         if ok == 0 {
             return;
         }
+        CLIP_LISTENER_READY.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_CLIPBOARDUPDATE {

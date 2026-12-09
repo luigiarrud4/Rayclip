@@ -682,8 +682,11 @@ Armadilhas conhecidas:
 
 - **Trava do `rayclip.exe` em uso**: `Stop-Process -Name rayclip -Force`
   primeiro (senÃ£o `os error 5` no link).
-- `npx tauri dev` serve `http://localhost:1420`; se o servidor nÃ£o subiu, a
-  janela fica em branco â€” em mÃ¡quina real use sempre `--debug --no-bundle`.
+- `npx tauri dev` serve o frontend de desenvolvimento pelo Vite em
+  `127.0.0.1:1420`; esse endereço existe apenas no fluxo de hot reload. O
+  executável Release/instalado usa o frontend embutido e não depende do servidor.
+  Se `target/debug/rayclip.exe` for aberto diretamente sem Vite, ele encaminha
+  para `target/release/rayclip.exe` quando disponível.
 - O `build.rs` chama `build_sqlcipher()` **antes** de `tauri_build::try_build`.
 - Pode sobrar `src-tauri/.cargo/config.toml` com `PERL5LIB` da tentativa antiga
   de OpenSSL â€” inofensivo, nÃ£o Ã© usado.

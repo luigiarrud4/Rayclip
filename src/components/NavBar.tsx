@@ -97,6 +97,14 @@ export function NavBar({
       <button className="back-button" onClick={onBack} title={t("Close")}>
         <ArrowLeft size={18} />
       </button>
+      {import.meta.env.DEV && (
+        <span
+          className="build-channel build-channel-debug"
+          title="Build de desenvolvimento: usa Vite em 127.0.0.1:1420 e não é a versão instalada."
+        >
+          DEBUG
+        </span>
+      )}
       <div className="search">
         <input
           ref={inputRef}

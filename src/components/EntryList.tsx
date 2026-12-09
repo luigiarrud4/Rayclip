@@ -212,9 +212,6 @@ async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false
     console.warn("arrasto do sistema falhou:", e);
   } finally {
     fim();
-    // Rede de segurança: se o plugin não chamar o callback, a lista não pode
-    // ficar com `_arrastando` preso (ela pararia de esconder a janela).
-    window.setTimeout(fim, 60_000);
   }
 }
 

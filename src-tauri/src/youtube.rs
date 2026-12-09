@@ -1,4 +1,4 @@
-//! Integração opcional com yt-dlp para baixar vídeos do YouTube.
+//! Integração opcional com yt-dlp para baixar mídia de plataformas compatíveis.
 //! O executável e o runtime JS são ferramentas externas: o Rayclip não os
 //! redistribui nem tenta contornar autenticação, DRM ou restrições do site.
 
@@ -172,7 +172,7 @@ fn estimate_download_size(
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("Could not estimate YouTube file size: {e}"))?;
+        .map_err(|e| format!("Could not estimate media file size: {e}"))?;
     DOWNLOAD_PID.store(child.id(), Ordering::SeqCst);
     let stdout = child.stdout.take().ok_or("Could not read size estimate")?;
     let reader = std::thread::spawn(move || read_capped_output(stdout, 4096));
@@ -562,19 +562,44 @@ pub fn install_tools(app: AppHandle, include_ffmpeg: bool) -> Result<ToolStatus,
 }
 
 pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
-    let url = url::Url::parse(raw.trim()).map_err(|_| "Enter a valid YouTube URL".to_string())?;
+    let url =
+        url::Url::parse(raw.trim()).map_err(|_| "Enter a valid video or media URL".to_string())?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    if !matches!(
-        host.as_str(),
-        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
-    ) {
-        return Err("Only YouTube video links are supported".into());
+    const SUPPORTED_DOMAINS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "tiktok.com",
+        "facebook.com",
+        "fb.watch",
+        "reddit.com",
+        "redd.it",
+        "twitch.tv",
+        "vimeo.com",
+        "dailymotion.com",
+        "soundcloud.com",
+        "streamable.com",
+        "pinterest.com",
+        "pin.it",
+    ];
+    if !SUPPORTED_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }) {
+        return Err("This site is not in Rayclip's supported download list".into());
     }
     if url.scheme() != "https" && url.scheme() != "http" {
-        return Err("Only http(s) YouTube links are supported".into());
+        return Err("Only http(s) media links are supported".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("YouTube URLs must not contain embedded credentials".into());
+        return Err("Media URLs must not contain embedded credentials".into());
+    }
+    if url.port().is_some() {
+        return Err("Media URLs must use the site's standard port".into());
     }
     Ok(url.to_string())
 }
@@ -650,7 +675,7 @@ pub fn download(
 ) -> Result<String, String> {
     let _download_guard = DOWNLOAD_LOCK
         .try_lock()
-        .map_err(|_| "A YouTube download is already running.".to_string())?;
+        .map_err(|_| "A media download is already running.".to_string())?;
     DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
     DOWNLOAD_ACTIVE.store(true, Ordering::SeqCst);
     let _active_guard = DownloadGuard;
@@ -664,7 +689,7 @@ pub fn download(
     let deno = find_tool(&app, "deno.exe").or_else(|| {
         yt.parent().map(|p| p.join("deno.exe")).filter(|p| p.is_file())
     }).ok_or_else(|| {
-        "Deno 2.3 or newer is required by yt-dlp for full YouTube support. Install Deno and add it to PATH.".to_string()
+        "Deno 2.3 or newer is required by yt-dlp for supported site extraction. Install Deno and add it to PATH.".to_string()
     })?;
     if !deno_is_compatible(&deno) {
         return Err(
@@ -692,7 +717,9 @@ pub fn download(
             .filter(|p| p.is_file())
     });
     if mode == "audio" && ffmpeg.is_none() {
-        return Err("FFmpeg is required to convert YouTube audio to MP3. Install FFmpeg and add it to PATH.".into());
+        return Err(
+            "FFmpeg is required to convert audio to MP3. Install FFmpeg and add it to PATH.".into(),
+        );
     }
 
     let selector = if mode == "audio" {
@@ -923,12 +950,22 @@ mod tests {
     }
 
     #[test]
-    fn aceita_apenas_urls_do_youtube() {
+    fn aceita_plataformas_conhecidas_e_rejeita_hosts_nao_confiaveis() {
         assert!(validate_youtube_url("https://youtu.be/dQw4w9WgXcQ").is_ok());
         assert!(validate_youtube_url("https://www.youtube.com/watch?v=abc").is_ok());
+        assert!(validate_youtube_url("https://www.instagram.com/reel/abc/").is_ok());
+        assert!(validate_youtube_url("https://x.com/user/status/123").is_ok());
+        assert!(validate_youtube_url("https://twitter.com/user/status/123").is_ok());
+        assert!(validate_youtube_url("https://www.tiktok.com/@user/video/123").is_ok());
+        assert!(validate_youtube_url("https://www.facebook.com/watch/?v=123").is_ok());
+        assert!(validate_youtube_url("https://www.reddit.com/r/videos/comments/abc").is_ok());
+        assert!(validate_youtube_url("https://clips.twitch.tv/example").is_ok());
+        assert!(validate_youtube_url("https://vimeo.com/123").is_ok());
         assert!(validate_youtube_url("https://example.com/video").is_err());
+        assert!(validate_youtube_url("https://instagram.com.example.org/reel/abc").is_err());
         assert!(validate_youtube_url("javascript:alert(1)").is_err());
         assert!(validate_youtube_url("https://user:pass@youtube.com/watch?v=abc").is_err());
+        assert!(validate_youtube_url("https://instagram.com:8443/reel/abc").is_err());
     }
 
     #[test]

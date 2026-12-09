@@ -117,16 +117,16 @@ export function YoutubeDownloadDialog({
     setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "starting" });
     try {
       const path = await api.youtubeDownload(url.trim(), mode, quality, folder);
-      onDone(t("YouTube download finished: {path}", { path }), "ok");
+      onDone(t("Media download finished: {path}", { path }), "ok");
       onClose();
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       if (message.toLowerCase().includes("cancelled by user")) {
         setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "cancelled" });
-        onDone(t("YouTube download cancelled"), "ok");
+        onDone(t("Media download cancelled"), "ok");
       } else {
         setError(message);
-        onDone(t("YouTube download failed: {msg}", { msg: message }), "err");
+        onDone(t("Media download failed: {msg}", { msg: message }), "err");
       }
     } finally {
       setBusy(false);
@@ -164,7 +164,7 @@ export function YoutubeDownloadDialog({
   const needsFfmpeg = mode === "audio" || quality === "best";
   const missingRequiredTools = !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg);
   const preparationMessages = [
-    t("Contacting YouTube…"),
+    t("Connecting to the site…"),
     t("Reading video information…"),
     t("Checking available formats…"),
     t("Preparing the download…"),
@@ -190,17 +190,17 @@ export function YoutubeDownloadDialog({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && !installing && onClose()}>
-      <div className="yt-dialog" role="dialog" aria-label={t("Download from YouTube")}>
+      <div className="yt-dialog" role="dialog" aria-label={t("Download from supported sites")}>
         <div className="yt-head">
           <span className="yt-glyph"><FileIcon size={17} /></span>
           <div>
-            <div className="yt-title">{t("Download from YouTube")}</div>
-            <div className="yt-sub">{t("Save a video or audio track to your computer")}</div>
+            <div className="yt-title">{t("Download from supported sites")}</div>
+            <div className="yt-sub">{t("Save a video or audio track from supported sites")}</div>
           </div>
         </div>
 
-        <label className="yt-label" htmlFor="yt-url">{t("YouTube URL")}</label>
-        <input id="yt-url" className="yt-input" autoFocus value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://www.youtube.com/watch?v=…" disabled={busy} />
+        <label className="yt-label" htmlFor="yt-url">{t("Video or media URL")}</label>
+        <input id="yt-url" className="yt-input" autoFocus value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://www.instagram.com/reel/…" disabled={busy} />
 
         <div className="yt-options">
           <div className="yt-field">
@@ -250,7 +250,7 @@ export function YoutubeDownloadDialog({
         </div>}
 
         {error && <div className="yt-error">{error}</div>}
-        <div className="yt-note">{t("Only download videos you have permission to save. YouTube restrictions still apply.")}</div>
+        <div className="yt-note">{t("Only download media you have permission to save. Site restrictions and access requirements still apply.")}</div>
         <div className="yt-foot">
             <button type="button" className="btn" onClick={() => busy ? void cancelDownload() : !installing && onClose()} disabled={cancelling || installing}>{installing ? t("Installing dependencies…") : busy ? (cancelling ? t("Cancelling…") : t("Cancel download")) : t("Cancel")}</button>
           <button type="button" className="btn primary" onClick={() => void start()} disabled={busy || installing || !url.trim() || !folder || !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg)}>{busy ? t("Downloading…") : t("Download")}</button>

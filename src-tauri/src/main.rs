@@ -1,11 +1,9 @@
 #![windows_subsystem = "windows"]
 
-/// O executável debug usa `devUrl` (http://localhost:1420), não o frontend
-/// empacotado. Quando iniciado diretamente pelo Explorer, fora de `tauri dev`,
-/// o Vite não está rodando e o WebView mostra `ERR_CONNECTION_REFUSED`.
-/// Espera o Vite terminar de subir e intercepta a ausência dele antes de abrir
-/// a janela. Assim o WebView nunca chega a mostrar ERR_CONNECTION_REFUSED por
-/// causa de uma inicialização mais lenta ou de um executável debug aberto à mão.
+/// O executável debug usa `devUrl` (Vite) para hot reload. Espera o servidor
+/// entregar o frontend correto antes de abrir o WebView. Se o debug for aberto
+/// diretamente, fora de `tauri dev`, encaminha para a Release independente
+/// quando ela existir, em vez de expor `ERR_CONNECTION_REFUSED` ao usuário.
 #[cfg(all(debug_assertions, windows))]
 fn ensure_dev_server() -> bool {
     use std::{
@@ -74,17 +72,35 @@ fn ensure_dev_server() -> bool {
         std::thread::sleep(Duration::from_millis(250));
     }
 
-    let title: Vec<u16> = "Rayclip — servidor de desenvolvimento ausente\0"
+    // Abrir `target/debug/rayclip.exe` pelo Explorer é um caminho comum durante
+    // testes. Não deixe esse executável mostrar uma página localhost recusada:
+    // se a Release independente já existe, encaminhe a abertura para ela.
+    // O fluxo `tauri dev` continua usando Vite/hot reload normalmente.
+    if let Ok(debug_exe) = std::env::current_exe() {
+        if let Some(target_dir) = debug_exe.parent().and_then(|p| p.parent()) {
+            let release_exe = target_dir.join("release").join("rayclip.exe");
+            if release_exe.is_file() {
+                let args: Vec<_> = std::env::args_os().skip(1).collect();
+                if std::process::Command::new(&release_exe)
+                    .args(args)
+                    .spawn()
+                    .is_ok()
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let title: Vec<u16> = "Rayclip — abra a versão independente\0"
         .encode_utf16()
         .collect();
     let message: Vec<u16> = concat!(
-        "O Rayclip de desenvolvimento depende do servidor Vite em http://127.0.0.1:1420, ",
-        "mas não está entregando a interface corretamente.\n\n",
-        "Para abrir corretamente:\n",
-        "1. Abra a pasta do projeto Rayclip.\n",
-        "2. Execute: npm run app:dev\n\n",
-        "Não abra target\\debug\\rayclip.exe diretamente.\n",
-        "Para usar sem servidor local, compile e abra a versão de release (tauri build)."
+        "Este executável de desenvolvimento não contém a interface: ela é servida pelo Vite.\n\n",
+        "Não foi encontrada uma versão independente compilada para abrir automaticamente.\n",
+        "Para uso normal, execute npm start na pasta do projeto ou instale o Rayclip.\n",
+        "A versão Release inclui a interface e não precisa de servidor local, Node.js ou Vite.\n\n",
+        "Para desenvolver com hot reload, execute npm run app:agent."
     )
     .encode_utf16()
     .chain(std::iter::once(0))

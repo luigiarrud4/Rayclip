@@ -1,5 +1,5 @@
 import type { Entry } from "./types";
-import { localeOf, type Lang, type T } from "./i18n";
+import { localeOf, type Lang, type T } from "./i18n.ts";
 
 /**
  * Arquivo derivado em `media/` (ícone do app de origem) servido pelo nosso

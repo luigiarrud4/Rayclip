@@ -25,6 +25,9 @@ again whenever you need it.
 >
 > **Padrão de diálogos nativos do Windows (06/12/2026):**
 > [`docs/ARQUITETURA_DIALOGOS_WINDOWS.md`](docs/ARQUITETURA_DIALOGOS_WINDOWS.md) — processo auxiliar isolado, janela principal oculta, owner nulo, restauração e invariantes para futuras alterações.
+>
+> **Suspensão da interface ao minimizar (07/12/2026):**
+> [`docs/ARQUITETURA_SUSPENSAO_UI.md`](docs/ARQUITETURA_SUSPENSAO_UI.md) — pausa visual sem desmontar o React/WebView2, retomada de mídia e preservação do estado da tela.
 
 ## 1. Engenharia reversa — Raycast para Windows (2.13.1)
 
@@ -1542,6 +1545,13 @@ antes de iniciar o aplicativo e separa os dois fluxos:
 - `RAYCLIP_MODE=agent` (padrão de `npm run app:agent`): inicia o modo de
   desenvolvimento com Vite em `localhost:1420`, hot reload e ferramentas de debug.
 
+Se `target/debug/rayclip.exe` for aberto diretamente fora do `tauri dev`, ele
+aguarda o Vite por até 30 segundos e, se o servidor não estiver disponível,
+encaminha a abertura para `target/release/rayclip.exe` quando essa versão existir.
+Assim, abrir o executável de desenvolvimento não deixa o usuário preso em uma
+página `127.0.0.1` recusada. O uso normal continua sendo `npm start` ou o instalador;
+ambos executam a Release com o frontend embutido e sem servidor local.
+
 O instalador NSIS é gerado para **Windows x64**. Ele inclui o bootstrapper oficial
 do Microsoft Edge WebView2 e instala o Runtime silenciosamente quando necessário;
 nesse caso, o computador de destino precisa de internet para baixar o Runtime.
@@ -1573,6 +1583,10 @@ ele continua dependendo do Vite e agora avisa quando o servidor está ausente.
   opção fica inativa (o app avisa e oferece ligar com um clique).
 
 ## Testes executados
+
+**Testes unitários do frontend:** execute `npm test` (Node.js 26 ou compatível).
+O comando cobre os utilitários de formatação e o gate que adia atualizações da
+lista enquanto a janela está minimizada.
 
 | Teste | Resultado |
 |---|---|

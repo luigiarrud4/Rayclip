@@ -38,6 +38,7 @@ import {
 } from "./lib/icons";
 import type { Entry, FilterId, Status, UpdateInfo } from "./lib/types";
 import { makeT, type Lang } from "./lib/i18n";
+import { createRefreshGate } from "./lib/refresh-gate";
 
 /**
  * Entradas por página. A busca e o filtro rodam no Rust (8.44), então a página
@@ -63,6 +64,68 @@ function recentWhenLabel(min: number, t: (s: string, v?: Record<string, string |
 }
 
 export default function App() {
+  const suspendedMedia = useRef<Set<HTMLMediaElement>>(new Set());
+  const [refreshGate] = useState(createRefreshGate);
+  const pendingRefresh = useRef<number | null>(null);
+  const refreshOnRestore = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const resumeMedia = () => {
+      const pending = [...suspendedMedia.current];
+      suspendedMedia.current.clear();
+      for (const media of pending) {
+        if (media.isConnected && !media.ended) void media.play().catch(() => {});
+      }
+    };
+    const onPlay = (event: Event) => {
+      if (!document.documentElement.classList.contains("app-minimized")) return;
+      const media = event.target;
+      if (media instanceof HTMLMediaElement) {
+        suspendedMedia.current.add(media);
+        media.pause();
+      }
+    };
+    document.addEventListener("play", onPlay, true);
+    void listen<boolean>("app:minimized", (event) => {
+      const minimized = event.payload;
+      document.documentElement.classList.toggle("app-minimized", minimized);
+      if (minimized) {
+        // Se já havia uma atualização agendada, transforme-a em uma única
+        // atualização pendente para executar depois da restauração.
+        const hadPendingRefresh = pendingRefresh.current !== null;
+        if (pendingRefresh.current !== null) {
+          window.clearTimeout(pendingRefresh.current);
+          pendingRefresh.current = null;
+        }
+        refreshGate.setMinimized(true);
+        if (hadPendingRefresh) refreshGate.request();
+        suspendedMedia.current.clear();
+        document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((media) => {
+          if (!media.paused && !media.ended) {
+            suspendedMedia.current.add(media);
+            media.pause();
+          }
+        });
+      } else {
+        resumeMedia();
+        if (refreshGate.setMinimized(false)) refreshOnRestore.current?.();
+      }
+    }).then((stop) => {
+      if (active) unlisten = stop;
+      else stop();
+    }).catch((error) => console.warn("rayclip: não foi possível acompanhar minimização", error));
+    return () => {
+      active = false;
+      unlisten?.();
+      document.removeEventListener("play", onPlay, true);
+      document.documentElement.classList.remove("app-minimized");
+      if (pendingRefresh.current !== null) window.clearTimeout(pendingRefresh.current);
+      pendingRefresh.current = null;
+      refreshOnRestore.current = null;
+      resumeMedia();
+    };
+  }, []);
   const [entries, setEntries] = useState<Entry[]>([]);
   /** Quantos itens casam no total (vem do Rust); `entries` é só a página. */
   const [total, setTotal] = useState(0);
@@ -182,6 +245,9 @@ export default function App() {
       const sel = selecionadoRef.current;
       const idsSelecionados = keepSelection ? selectionRef.current : [];
       const paginaAtual = await api.searchEntries(q, f, 0, PAGE);
+      // Uma consulta iniciada antes da minimização também não deve atualizar o
+      // React em segundo plano. A restauração fará uma consulta consolidada.
+      if (!refreshGate.request()) return;
       // Uma busca mais nova pode terminar antes desta (teclas rápidas ou
       // eventos do clipboard). Resposta velha nunca pode sobrescrever a atual.
       if (
@@ -198,6 +264,7 @@ export default function App() {
         let offset = items.length;
         while (offset < paginaAtual.total && faltamSelecionados()) {
           const next = await api.searchEntries(q, f, offset, PAGE);
+          if (!refreshGate.request()) return;
           if (
             seq !== refreshSeq.current ||
             consulta.current.query !== q ||
@@ -230,6 +297,7 @@ export default function App() {
       const offset = entries.length;
       const seq = refreshSeq.current;
       const page = await api.searchEntries(q, f, offset, PAGE);
+      if (!refreshGate.request()) return;
       // O filtro pode mudar enquanto o invoke está em voo; não anexe a página
       // anterior ao conjunto novo nem aceite offset que já ficou obsoleto.
       if (
@@ -254,14 +322,15 @@ export default function App() {
   }, [entries.length, total]);
 
   // Uma cópia dispara 2–3 eventos (novo item, OCR, link). Recarrega uma vez só.
-  const pending = useRef<number | null>(null);
   const refreshSoon = useCallback(() => {
-    if (pending.current !== null) window.clearTimeout(pending.current);
-    pending.current = window.setTimeout(() => {
-      pending.current = null;
+    if (!refreshGate.request()) return;
+    if (pendingRefresh.current !== null) window.clearTimeout(pendingRefresh.current);
+    pendingRefresh.current = window.setTimeout(() => {
+      pendingRefresh.current = null;
       void refresh();
     }, 140);
-  }, [refresh]);
+  }, [refresh, refreshGate]);
+  refreshOnRestore.current = refreshSoon;
 
   // Digitar/filtrar = nova consulta no Rust. 90 ms de debounce: tecla rápida
   // não vira 10 idas e voltas, e mesmo assim a lista acompanha o texto.
@@ -1145,7 +1214,7 @@ export default function App() {
       },
       {
         id: "youtube-download",
-        label: t("Download from YouTube…"),
+        label: t("Download from supported sites…"),
         icon: <FileIcon size={15} />,
         run: () => {
           setPanelOpen(false);

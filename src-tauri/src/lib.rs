@@ -20,7 +20,7 @@ mod youtube;
 
 use clipboard_win::Setter;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use store::{Entry, Store};
@@ -1429,6 +1429,11 @@ fn lock_ignores(m: &Mutex<Vec<u32>>) -> std::sync::MutexGuard<'_, Vec<u32>> {
 /// `true` desde a criação (o Tauri mapeia a janela mesmo com `visible: false`),
 /// o que furava qualquer decisão de "mostrar/esconder".
 static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Estado de minimização da janela principal. Não confundir com `SHOWN`: o
+/// Rayclip também é escondido na bandeja/ao perder foco, mas isso não significa
+/// que o usuário pediu para suspender a interface.
+static UI_MINIMIZED: AtomicBool = AtomicBool::new(false);
 
 /// Um arrasto para fora está em andamento (a janela não esconde).
 static ARRASTANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4364,6 +4369,11 @@ fn show_window(app: &AppHandle) {
     // lento do AttachThreadInput.
     win32::allow_foreground_any();
     if let Some(win) = app.get_webview_window("main") {
+        // A janela pode ter sido minimizada pelo Windows. `show()` sozinho não
+        // é suficiente em todos os caminhos; restaure antes de reaplicar foco.
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
         // Medido com A/B: `win.show()` (abaixo) e um `ShowWindow` direto dão o
         // mesmo tempo até a janela aparecer (2 ms, 5 de 5). Fica o caminho
         // simples do Tauri — a versão "rápida" foi descartada por não ter ganho.
@@ -4904,23 +4914,22 @@ fn source_of_clipboard(media_dir: &std::path::Path) -> (Option<String>, Option<S
 /// clipboard não avançam este valor, permitindo que o polling tente novamente.
 static LAST_SEQ: AtomicU32 = AtomicU32::new(0);
 
-/// Uma passada de captura: se a sequência do clipboard mudou, lê o conteúdo e
-/// registra no histórico. Chamada pelo listener do Windows (instantâneo) e pelo
-/// polling de segurança.
-fn capture_cycle(app: &AppHandle) {
+/// Copia o payload do clipboard enquanto a notificação ainda está sendo
+/// tratada. A decodificação de imagem e a persistência ficam para o worker.
+fn capture_snapshot(app: &AppHandle) -> Option<(u32, capture::Captured)> {
     let state = match app.try_state::<AppState>() {
         Some(s) => s,
-        None => return,
+        None => return None,
     };
     // Serializa a leitura com as cópias/colagens feitas pelo próprio Rayclip.
     // Sem esta trava, o listener podia acordar o worker entre write_clipboard()
     // e o registro da sequência em ignore_sequences, capturando o próprio item
     // do Rayclip como se tivesse sido copiado por outro aplicativo.
-    let (seq, captured) = {
+    let captured = {
         let _clipboard_serial = lock_paste();
         let seq = win32::sequence_number();
         if LAST_SEQ.load(Ordering::SeqCst) == seq {
-            return;
+            return None;
         }
 
         let was_ours = {
@@ -4935,7 +4944,7 @@ fn capture_cycle(app: &AppHandle) {
         };
         if was_ours {
             LAST_SEQ.store(seq, Ordering::SeqCst);
-            return;
+            return None;
         }
         let (ignore_pm, keep_sensitive) = {
             let cfg = lock_settings(&state.settings);
@@ -4945,16 +4954,24 @@ fn capture_cycle(app: &AppHandle) {
             Ok(captured) => captured,
             Err(()) => {
                 log("capture: clipboard ocupado; sequencia sera tentada novamente");
-                return;
+                return None;
             }
         };
         // A sequência só é confirmada depois de a abertura/leitura ter sido resolvida.
         // `Ok(None)` representa conteúdo vazio, formato não suportado ou política de
         // privacidade; esses casos não devem ficar em retry infinito.
         LAST_SEQ.store(seq, Ordering::SeqCst);
-        (seq, captured)
+        captured.map(|captured| (seq, captured))
     };
-    let Some(captured) = captured else { return };
+    captured
+}
+
+/// Processa um snapshot já retirado do clipboard. Pode levar mais tempo sem
+/// bloquear a leitura das próximas notificações do Windows.
+fn process_capture(app: &AppHandle, seq: u32, captured: capture::Captured) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
     let (source, source_icon) = {
         let media_dir = lock_store(&state.store).media_dir();
         source_of_clipboard(&media_dir)
@@ -5014,36 +5031,44 @@ fn capture_cycle(app: &AppHandle) {
     }
 }
 
+/// Fallback usado somente quando o listener nativo não conseguiu registrar.
+fn capture_cycle(app: &AppHandle) {
+    if let Some((seq, captured)) = capture_snapshot(app) {
+        process_capture(app, seq, captured);
+    }
+}
+
 fn start_watcher(app: AppHandle) {
     LAST_SEQ.store(win32::sequence_number(), Ordering::SeqCst);
-    // Coalesce notificações: durante uma captura lenta, um único sinal pendente
-    // basta para reler a sequência mais recente e impede crescimento ilimitado
-    // da fila. Isso prioriza o estado mais novo, mas não preserva snapshots de
-    // cópias intermediárias: WM_CLIPBOARDUPDATE não carrega os bytes copiados.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-
-    // 1) Listener do Windows (`AddClipboardFormatListener`): reduz a latência
-    //    em relação ao polling, notificando assim que o clipboard muda. O worker
-    //    lê o conteúdo depois; cópias substituídas antes dessa leitura não podem
-    //    ser reconstruídas a partir da mensagem.
+    // O callback lê os bytes imediatamente e envia o snapshot completo ao
+    // worker. Enfileirar apenas `()` fazia o worker ler um clipboard já
+    // substituído quando uma captura anterior demorava (imagem, por exemplo).
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, capture::Captured)>();
     let tx_listener = tx.clone();
+    let app_listener = app.clone();
     win32::on_clipboard_change(move || {
-        let _ = tx_listener.try_send(());
+        if let Some(snapshot) = capture_snapshot(&app_listener) {
+            if tx_listener.send(snapshot).is_err() {
+                log("capture: worker de snapshots encerrou");
+            }
+        }
     });
 
-    // 2) Rede de segurança: se o listener não registrar (sistema antigo), o
-    //    polling ainda pega a mudança — mais devagar, mas pega.
-    let tx_poll = tx.clone();
+    // Decodificação, geração de miniaturas e gravação nunca bloqueiam a janela
+    // message-only; o canal preserva a ordem e o conteúdo de cada snapshot.
+    let app_worker = app.clone();
+    std::thread::spawn(move || {
+        while let Ok((seq, captured)) = rx.recv() {
+            process_capture(&app_worker, seq, captured);
+        }
+    });
+
+    // Rede de segurança enquanto o listener ainda inicializa ou se falhar.
+    let app_poll = app.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(700));
-        let _ = tx_poll.try_send(());
-    });
-
-    // 3) Todo o trabalho pesado (ler clipboard, gerar imagem, gravar) acontece
-    //    aqui, fora da thread da janela de mensagens do listener.
-    std::thread::spawn(move || {
-        while rx.recv().is_ok() {
-            capture_cycle(&app);
+        if !win32::clipboard_listener_ready() {
+            capture_cycle(&app_poll);
         }
     });
 }
@@ -5792,6 +5817,17 @@ pub fn run() {
                 tentar_capas_pendentes(window.app_handle().clone());
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                if window.label() == "main" {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    if UI_MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized {
+                        let _ = window.emit("app:minimized", minimized);
+                        log(if minimized {
+                            "ui: suspensao por minimizacao"
+                        } else {
+                            "ui: retomada apos minimizacao"
+                        });
+                    }
+                }
                 if window.is_visible().unwrap_or(false) {
                     if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
                         let scale = window.scale_factor().unwrap_or(1.0);
@@ -5805,7 +5841,24 @@ pub fn run() {
                     }
                 }
             }
+            tauri::WindowEvent::Focused(true) => {
+                // Alguns caminhos de restauração do Windows entregam foco antes
+                // do resize. Esta leitura é uma rede de segurança para retomar
+                // a UI sem esperar outro evento de tamanho.
+                if window.label() == "main" {
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    if UI_MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized {
+                        let _ = window.emit("app:minimized", minimized);
+                    }
+                }
+            }
             tauri::WindowEvent::Focused(false) => {
+                // Minimizar também gera perda de foco. Não transforme esse
+                // gesto em auto-hide: a janela precisa continuar minimizada
+                // para que o Windows/tray/hotkey consiga restaurá-la.
+                if window.label() == "main" && window.is_minimized().unwrap_or(false) {
+                    return;
+                }
                 // O WebView2 às vezes "rouba" o foco da janela tao (menus,
                 // dropdowns, páginas internas), então o único juiz é o primeiro
                 // plano real do Windows: se ainda é um processo nosso (inclusive
