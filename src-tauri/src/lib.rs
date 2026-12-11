@@ -5237,6 +5237,17 @@ pub fn run() {
         return;
     }
 
+    // Confere/repara o auto-start antes do mutex. Assim, se uma cópia nova
+    // for aberta enquanto a antiga ainda está rodando, ela atualiza o caminho
+    // da tarefa para o próprio executável e só então entrega o foco à antiga.
+    let startup_cfg = settings::Settings::load_sem_app();
+    if startup_cfg.launch_at_login {
+        match sysinteg::set_startup(true) {
+            Ok(()) => log("autostart: tarefa verificada antes da checagem de instância"),
+            Err(e) => log(&format!("autostart: falha na verificação antecipada: {e}")),
+        }
+    }
+
     let abrir_no_inicio = std::env::args().any(|a| a == "--open");
     log(&format!("inicio: abrir_no_inicio={abrir_no_inicio}"));
 

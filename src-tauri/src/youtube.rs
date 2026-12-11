@@ -562,7 +562,7 @@ pub fn install_tools(app: AppHandle, include_ffmpeg: bool) -> Result<ToolStatus,
 }
 
 pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
-    let url =
+    let mut url =
         url::Url::parse(raw.trim()).map_err(|_| "Enter a valid video or media URL".to_string())?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     const SUPPORTED_DOMAINS: &[&str] = &[
@@ -600,6 +600,40 @@ pub fn validate_youtube_url(raw: &str) -> Result<String, String> {
     }
     if url.port().is_some() {
         return Err("Media URLs must use the site's standard port".into());
+    }
+
+    // O extrator Vimeo do yt-dlp 2026.11.23 exige sessão no endpoint da página
+    // pública (`vimeo.com/<id>`), mesmo para vídeos públicos. O player de
+    // incorporação continua extraível sem login em vídeos que permitem embed.
+    // Converta somente URLs da página comum com ID numérico; preserve URLs do
+    // player e hashes de privacidade usados em links não listados.
+    if host == "vimeo.com" || host == "www.vimeo.com" {
+        let segments = url
+            .path_segments()
+            .map(|parts| {
+                parts
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if let Some((index, video_id)) = segments
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, part)| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+        {
+            let video_id = video_id.clone();
+            let privacy_hash = segments.get(index + 1).cloned();
+            url.set_host(Some("player.vimeo.com"))
+                .map_err(|_| "Invalid Vimeo video URL".to_string())?;
+            url.set_path(&format!("/video/{video_id}"));
+            if url.query_pairs().all(|(key, _)| key != "h") {
+                if let Some(hash) = privacy_hash.as_deref() {
+                    url.query_pairs_mut().append_pair("h", hash);
+                }
+            }
+        }
     }
     Ok(url.to_string())
 }
@@ -759,6 +793,9 @@ pub fn download(
         // antes de criar o arquivo. Não usar --restrict-filenames: títulos
         // Unicode continuam preservados.
         .arg("--windows-filenames")
+        // stdout é capturado por pipe; sem --progress, o yt-dlp suprime as
+        // atualizações automáticas e o template não chega ao parser abaixo.
+        .arg("--progress")
         .arg("--remote-components").arg("ejs:github")
         .arg("--js-runtimes").arg(format!("deno:{}", deno.display()))
         .arg("--output").arg(download_output_template(dir))
@@ -966,6 +1003,26 @@ mod tests {
         assert!(validate_youtube_url("javascript:alert(1)").is_err());
         assert!(validate_youtube_url("https://user:pass@youtube.com/watch?v=abc").is_err());
         assert!(validate_youtube_url("https://instagram.com:8443/reel/abc").is_err());
+    }
+
+    #[test]
+    fn normaliza_pagina_publica_do_vimeo_para_o_player_extraivel() {
+        assert_eq!(
+            validate_youtube_url("https://vimeo.com/22439234").unwrap(),
+            "https://player.vimeo.com/video/22439234"
+        );
+        assert_eq!(
+            validate_youtube_url("https://www.vimeo.com/channels/staffpicks/22439234/").unwrap(),
+            "https://player.vimeo.com/video/22439234"
+        );
+        assert_eq!(
+            validate_youtube_url("https://vimeo.com/22439234/secret123").unwrap(),
+            "https://player.vimeo.com/video/22439234?h=secret123"
+        );
+        assert_eq!(
+            validate_youtube_url("https://player.vimeo.com/video/22439234").unwrap(),
+            "https://player.vimeo.com/video/22439234"
+        );
     }
 
     #[test]

@@ -293,22 +293,92 @@ pub fn is_elevated() -> bool {
 
 /// A tarefa agendada existe e está ativa?
 pub fn startup_task_active() -> bool {
-    // `schtasks /Query` fala a lingua do Windows ("Desativado" em pt-BR),
-    // entao procurar "Disabled" dava falso-positivo e a tarefa era recriada
-    // a cada abertura. O /XML nao e traduzido.
-    match schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]) {
-        Ok(xml) => {
-            let lower = xml.to_lowercase();
-            match lower.split("<enabled>").nth(1) {
-                Some(rest) => rest
-                    .split("</enabled>")
-                    .next()
-                    .map(|v| v.trim() != "false")
-                    .unwrap_or(true),
-                None => true,
-            }
-        }
-        Err(_) => false,
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    startup_task_matches(&exe)
+}
+
+fn startup_task_matches(exe: &std::path::Path) -> bool {
+    let Ok(xml) = schtasks(&["/Query", "/TN", TASK_NAME, "/XML"]) else {
+        return false;
+    };
+    let lower = xml.to_lowercase();
+    let command = lower
+        .split("<command>")
+        .nth(1)
+        .and_then(|s| s.split("</command>").next())
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    let expected = exe.to_string_lossy().to_lowercase();
+    let enabled = lower
+        .split("<enabled>")
+        .nth(1)
+        .and_then(|s| s.split("</enabled>").next())
+        .map(|s| s.trim() != "false")
+        .unwrap_or(true);
+
+    enabled
+        && command == expected
+        && lower.contains("<boottrigger")
+        && lower.contains("<logontrigger")
+        && lower.contains("<startwhenavailable>true</startwhenavailable>")
+        && lower.contains("<multipleinstancespolicy>ignorenew</multipleinstancespolicy>")
+}
+
+fn registry_startup_matches(exe: &std::path::Path) -> bool {
+    let Ok(output) = reg(&["query", RUN_KEY, "/v", APP_NAME]) else {
+        return false;
+    };
+    let expected = exe.to_string_lossy();
+    output.lines().any(|line| {
+        line.contains(APP_NAME)
+            && line
+                .split("REG_SZ")
+                .nth(1)
+                .map(|value| {
+                    value
+                        .trim()
+                        .trim_matches('"')
+                        .eq_ignore_ascii_case(&expected)
+                })
+                .unwrap_or(false)
+    })
+}
+
+fn register_startup_task(exe: &std::path::Path) -> Result<(), String> {
+    let exe = exe.to_string_lossy().replace('\'', "''");
+    let working_dir = std::path::Path::new(&*exe)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_default();
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $action=New-ScheduledTaskAction -Execute '{exe}' -WorkingDirectory '{working_dir}'; $triggers=@(New-ScheduledTaskTrigger -AtStartup; New-ScheduledTaskTrigger -AtLogOn); $settings=New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero); $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $principal=New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Highest; Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger $triggers -Settings $settings -Principal $principal -Description 'Rayclip Auto-Startup (Admin Mode)' -Force | Out-Null"
+    );
+    use base64::Engine;
+    use std::os::windows::process::CommandExt;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("PowerShell Task Scheduler: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if error.is_empty() {
+            "falha ao registrar a tarefa Rayclip".into()
+        } else {
+            error
+        })
     }
 }
 
@@ -319,6 +389,9 @@ pub fn startup_task_active() -> bool {
 /// preferido é uma Tarefa Agendada com `/RL HIGHEST` (dispara no login já como
 /// administrador, sem prompt). `Run` e o atalho na pasta Inicializar ficam como
 /// alternativa se o agendador não estiver disponível.
+/// Mantém o auto-start com o mesmo contrato do KitLugia. A verificação roda
+/// antes do mutex de instância única, então abrir um executável novo também
+/// corrige a tarefa mesmo quando a instância antiga já está aberta.
 pub fn set_startup(enable: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let lnk = startup_shortcut();
@@ -326,54 +399,67 @@ pub fn set_startup(enable: bool) -> Result<(), String> {
     if !enable {
         let _ = schtasks(&["/Delete", "/TN", TASK_NAME, "/F"]);
         let _ = reg(&["delete", RUN_KEY, "/v", APP_NAME, "/f"]);
-        if let Some(lnk) = lnk {
-            let _ = std::fs::remove_file(lnk);
+        if let Some(path) = lnk {
+            let _ = std::fs::remove_file(path);
         }
         return Ok(());
     }
 
-    let action = format!("\"{}\"", exe.display());
-    let task = schtasks(&[
-        "/Create", "/TN", TASK_NAME, "/TR", &action, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
-    ]);
-    match task {
-        Ok(_) => {
-            // Evita abrir duas instâncias: remove os outros mecanismos.
-            let _ = reg(&["delete", RUN_KEY, "/v", APP_NAME, "/f"]);
-            if let Some(lnk) = lnk {
-                if lnk.exists() {
-                    let _ = std::fs::remove_file(lnk);
-                }
+    // Igual ao Kit: Run fica como via auxiliar; a tarefa elevada é a via real
+    // para o executável com manifesto requireAdministrator.
+    let task_matches = is_elevated() && startup_task_matches(&exe);
+    let registry_matches = registry_startup_matches(&exe);
+    if task_matches && registry_matches {
+        if let Some(path) = lnk {
+            let _ = std::fs::remove_file(path);
+        }
+        return Ok(());
+    }
+
+    let value = format!("\"{}\"", exe.display());
+    let reg_ok = registry_matches
+        || reg(&[
+            "add", RUN_KEY, "/v", APP_NAME, "/t", "REG_SZ", "/d", &value, "/f",
+        ])
+        .is_ok();
+
+    let task_result = if is_elevated() {
+        if task_matches {
+            Ok(())
+        } else {
+            register_startup_task(&exe)
+        }
+    } else {
+        Err("Rayclip precisa estar elevado para registrar a tarefa com nível Highest".into())
+    };
+
+    match task_result {
+        Ok(()) => {
+            if let Some(path) = lnk {
+                let _ = std::fs::remove_file(path);
             }
             Ok(())
         }
-        Err(task_err) => {
-            // Plano B: chave Run (sem elevação) e por último o atalho.
-            let value = format!("\"{}\"", exe.display());
-            if reg(&[
-                "add", RUN_KEY, "/v", APP_NAME, "/t", "REG_SZ", "/d", &value, "/f",
-            ])
-            .is_ok()
-            {
-                return Ok(());
-            }
-            let lnk = lnk.ok_or_else(|| format!("sem pasta Inicializar ({task_err})"))?;
+        Err(_error) if reg_ok => Ok(()),
+        Err(error) => {
+            let path =
+                lnk.ok_or_else(|| format!("Task Scheduler: {error}; pasta Startup indisponível"))?;
             let script = format!(
-                "$s=(New-Object -COM WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
-                lnk.display(),
-                exe.display(),
-                exe.parent().map(|p| p.display().to_string()).unwrap_or_default()
+                "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.WorkingDirectory='{}';$s.Save()",
+                path.display().to_string().replace('\'', "''"),
+                exe.display().to_string().replace('\'', "''"),
+                exe.parent().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''")
             );
             let mut cmd = Command::new("powershell");
             let out = hidden(&mut cmd)
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
                 .output()
                 .map_err(|e| format!("powershell: {e}"))?;
-            if lnk.exists() {
+            if path.exists() {
                 Ok(())
             } else {
                 Err(format!(
-                    "{task_err} / {}",
+                    "{error} / {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 ))
             }
