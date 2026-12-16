@@ -2528,19 +2528,19 @@ async fn search_entries(
         let lim = limit.unwrap_or(200).clamp(1, 2000);
 
         let store = lock_store(&state.store);
-        let db = store
+        let _db = store
             .db()
             .ok_or_else(|| "banco nao esta aberto".to_string())?;
-        // Ordenação de origem (fixados na mão, depois recência) vinda do banco.
-        let mut base: Vec<Entry> = store
+        // A busca recebe referências às entradas completas: clonar/projetar
+        // primeiro cortava texto e OCR em 4 KiB. Mantemos o lock apenas durante
+        // a varredura e clonamos a projeção curta somente da página encontrada;
+        // assim não duplicamos o histórico inteiro nem enviamos conteúdo longo
+        // pelo IPC.
+        let mut base: Vec<&Entry> = store
             .entries
             .iter()
             .filter(|e| search::matches_filter(e, &f))
-            .map(projeta_entry)
             .collect();
-        drop(db);
-        drop(store);
-
         base.sort_by(|a, b| {
             b.pinned.cmp(&a.pinned).then_with(|| {
                 if a.pinned {
@@ -2551,7 +2551,9 @@ async fn search_entries(
             })
         });
 
-        let (itens, total) = search::filtrar(base, &q, &f, off, lim);
+        let (encontrados, total) = search::filtrar(&base, &q, &f, off, lim);
+        let itens: Vec<Entry> = encontrados.into_iter().map(projeta_entry).collect();
+        drop(store);
         let bytes = serde_json::to_string(&itens).map(|s| s.len()).unwrap_or(0);
         log(&format!(
             "busca: q={:?} filtro={} offset={} -> {} de {} itens, {} KB, {} ms",
@@ -2603,6 +2605,29 @@ fn projeta_entry(e: &Entry) -> Entry {
         pinned: e.pinned,
         pin_order: e.pin_order,
         hash: e.hash.clone(),
+    }
+}
+
+#[cfg(test)]
+mod busca_projection {
+    use super::*;
+
+    #[test]
+    fn resposta_da_lista_continua_limitada_a_quatro_kib() {
+        let texto = "x".repeat(LIST_TEXT_MAX + 512);
+        let entrada = Entry {
+            id: "projecao-longa".into(),
+            kind: "text".into(),
+            title: "Documento longo".into(),
+            text: Some(texto.clone()),
+            ocr_text: Some(texto.clone()),
+            ..Default::default()
+        };
+
+        let projetada = projeta_entry(&entrada);
+        assert_eq!(projetada.text.as_deref().unwrap().len(), LIST_TEXT_MAX);
+        assert_eq!(projetada.ocr_text.as_deref().unwrap().len(), LIST_TEXT_MAX);
+        assert_eq!(entrada.text.as_deref().unwrap().len(), LIST_TEXT_MAX + 512);
     }
 }
 
@@ -3198,6 +3223,47 @@ async fn save_image_as(
     Ok(Some(path))
 }
 
+/// Cria uma cópia normal da imagem em `<dados>/exports/` para compartilhamento.
+/// O histórico continua criptografado; a cópia exportada é persistente e não
+/// passa pela limpeza automática da pasta temporária usada em arrastos.
+#[tauri::command]
+async fn export_image_path(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let (entry, bytes, dir) = {
+        let store = lock_store(&state.store);
+        let entry = store
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "entry not found".to_string())?;
+        if !entry.has_image {
+            return Err("this entry has no image".into());
+        }
+        let bytes = store
+            .image_bytes(&id)
+            .ok_or_else(|| "image data is missing".to_string())?;
+        (entry, bytes, store.dir.clone())
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = dir.join("exports");
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let is_gif = entry.gif || bytes.starts_with(b"GIF8");
+        let filename = if is_gif && !entry.gif {
+            let mut entry = entry;
+            entry.gif = true;
+            nome_materializado(&entry, &id)
+        } else {
+            nome_materializado(&entry, &id)
+        };
+        let path = folder.join(filename);
+        // BLOBs de imagem já estão em PNG ou GIF após a captura. Gravá-los
+        // diretamente preserva transparência, animação e qualidade original.
+        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Mesma coisa sem diálogo (usado nos testes automatizados).
 ///
 /// Escreve em **qualquer** caminho recebido, então só existe nas builds de
@@ -3398,6 +3464,13 @@ fn write_entry_as(
     // transforme uma imagem sem payload em um arquivo de texto vazio.
     if entry.has_image {
         return Err("image data is missing".into());
+    }
+    if ext == "rtf" {
+        if let Some(rtf) = entry.rtf.as_deref() {
+            let bytes = capture::decode_rtf_bytes(rtf)
+                .ok_or_else(|| "stored RTF data is invalid".to_string())?;
+            return std::fs::write(path, bytes).map_err(|e| e.to_string());
+        }
     }
     // Entrada de arquivo (PDF, vídeo, doc): copia os bytes originais. Antes só
     // copiava quando a extensão batia; com "Save as TXT" num PDF caía no ramo
@@ -4946,11 +5019,15 @@ fn capture_snapshot(app: &AppHandle) -> Option<(u32, capture::Captured)> {
             LAST_SEQ.store(seq, Ordering::SeqCst);
             return None;
         }
-        let (ignore_pm, keep_sensitive) = {
+        let (ignore_pm, keep_sensitive, excluded_apps) = {
             let cfg = lock_settings(&state.settings);
-            (cfg.ignore_password_managers, cfg.capture_sensitive)
+            (
+                cfg.ignore_password_managers,
+                cfg.capture_sensitive,
+                cfg.excluded_apps.clone(),
+            )
         };
-        let captured = match capture::read_current(ignore_pm, keep_sensitive) {
+        let captured = match capture::read_current(ignore_pm, keep_sensitive, &excluded_apps) {
             Ok(captured) => captured,
             Err(()) => {
                 log("capture: clipboard ocupado; sequencia sera tentada novamente");
@@ -5538,6 +5615,7 @@ pub fn run() {
             paste_many,
             paste_files,
             save_image_as,
+            export_image_path,
             save_entry_as,
             save_image_to,
             save_many,

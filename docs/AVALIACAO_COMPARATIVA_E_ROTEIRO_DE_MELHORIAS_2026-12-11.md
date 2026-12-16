@@ -1,9 +1,9 @@
 # Rayclip — avaliação comparativa, auditoria do código e roteiro de melhorias
 
 **Data:** 11/12/2026  
-**Versão identificada no workspace:** `0.1.78` (`package.json` e `src-tauri/Cargo.toml`)  
+**Versão-base publicada:** `0.1.79` (`package.json` e `src-tauri/Cargo.toml`)
 **Workspace:** `C:\Users\Lugia\Projects\rayclip` (`/rayclip`)  
-**Escopo:** registrar a avaliação comparativa anterior, verificar no código os pontos citados como oportunidades e propor um roteiro técnico sem alterar o comportamento do aplicativo nesta rodada.
+**Escopo:** registrar a avaliação comparativa, verificar as oportunidades no código e acompanhar sua implementação incremental. A primeira correção P0 (busca integral) foi implementada após a publicação da v0.1.79.
 
 > Este documento é uma auditoria de estado do código, não uma declaração de que os recursos propostos já foram implementados. As referências a arquivos e linhas são pontos de partida; as linhas podem mudar em futuras alterações.
 
@@ -17,18 +17,18 @@ O Rayclip é um gerenciador de histórico de clipboard para Windows construído 
 
 | Prioridade | Área | Situação confirmada | Direção |
 |---|---|---|---|
-| P0 | Formatos ricos | HTML/RTF são capturados e persistidos, mas a colagem textual publica apenas Unicode text | Implementar publicação segura de HTML/RTF e seleção de formato |
-| P0 | Busca longa | O conteúdo enviado à busca é truncado a 4 KiB por campo | Pesquisar o conteúdo integral no backend sem aumentar o payload da lista |
+| P0 | Formatos ricos | **Backend implementado nesta rodada:** publica CF_HTML/RTF com fallback Unicode; validação manual em apps Windows pendente | Testar Word/Outlook/navegadores e decidir se ainda é necessário um seletor explícito de formato |
+| P0 | Busca longa | **Corrigido nesta rodada:** pesquisa usa texto/OCR integrais; resposta da lista continua limitada a 4 KiB | Medir latência/lock em históricos grandes e preservar testes de regressão |
 | P1 | Coleções e tags | Não há entidades/relacionamentos correspondentes no modelo e schema atuais | Criar organização persistente sem mudar o histórico padrão |
 | P1 | QR Code | Não foi encontrada implementação de decodificação QR | Adicionar ação explícita para extrair texto/URL de imagem |
 | P1 | Snippets | Não há entidade/fluxo de snippets no modelo atual | Permitir salvar entradas como snippets reutilizáveis |
-| P1 | Privacidade por aplicativo | Já há proteção de conteúdo sensível e lista de gerenciadores de senha | Evoluir para lista configurável de aplicativos excluídos |
+| P1 | Privacidade por aplicativo | **Implementado nesta rodada:** lista configurável de até 128 executáveis, aplicada antes da captura | Testar com processos reais e confirmar o fluxo de edição/remoção |
 | P2 | Busca e indexação | Busca em memória com cache, sem índice textual persistente identificado | Avaliar FTS/indexação incremental somente após benchmark |
 | P2 | Sincronização | Não encontrada | Considerar apenas como recurso opcional, E2E e sem enfraquecer o modo local |
 
 ## 2. Estado do workspace e limites desta auditoria
 
-No início da inspeção, `git status --short` apresentou alterações preexistentes que foram preservadas:
+Na auditoria que originou este documento, `git status --short` apresentou alterações preexistentes que foram preservadas e posteriormente incluídas na publicação `v0.1.79`:
 
 ```text
  M docs/AUDITORIA_TECNICA_E_HISTORICO_2026-11-30.md
@@ -39,7 +39,7 @@ No início da inspeção, `git status --short` apresentou alterações preexiste
 ?? home=C#/
 ```
 
-Não executar `reset`, `clean`, checkout, commit ou descarte dessas alterações. Esta rodada deve adicionar somente este documento. Os diretórios/arquivos não rastreados `.work/` e `home=C#/` também devem permanecer intocados.
+Após a publicação `v0.1.79`, a árvore rastreada ficou limpa. `.work/` e `home=C#/` são artefatos locais excluídos apenas no `.git/info/exclude`; permanecem fora do repositório e não devem ser removidos nem enviados.
 
 O código foi inspecionado principalmente em `capture.rs`, `search.rs`, `store.rs`, `ocr.rs`, `key.rs`, `settings.rs`, `lib.rs`, `App.tsx`, `DetailsPane.tsx`, `NavBar.tsx` e `types.ts`. Não foi feita nesta rodada uma bateria manual com Word, Outlook, navegadores, Discord, Paint ou outros consumidores de clipboard.
 
@@ -116,60 +116,65 @@ Não atribuir superioridade global ao Rayclip: os concorrentes têm ecossistemas
 
 ### 4.1 P0 — republicação segura de HTML e RTF
 
-**Achado confirmado.**
+**Achado confirmado; publicação de formatos ricos implementada no backend em 12/12/2026.**
 
 Arquivos e pontos relevantes:
 - `src-tauri/src/capture.rs:10-18`: `Captured::Text` transporta `text`, `html` e `rtf`.
 - `src-tauri/src/capture.rs:231-267`: a captura lê `CF_UNICODETEXT`, o formato HTML e o formato registrado `Rich Text Format`, respeitando limites de tamanho.
 - `src-tauri/src/capture.rs:637-673`: a entrada mantém `html` e `rtf`.
 - `src-tauri/src/store.rs:60-64` e `79-130`: `Entry` e a tabela `entries` persistem HTML/RTF como texto.
-- `src-tauri/src/capture.rs:803-839`: `write_entry` escreve `CF_HDROP` para arquivos, publica imagens pelo módulo dedicado e, para texto, publica somente `formats::Unicode`. O próprio comentário explica que HTML/RTF foram deliberadamente omitidos para evitar conteúdo rico incompleto ou incompatível.
-- `src-tauri/src/lib.rs:2639-2656`: `copy_entry_inner` chama `capture::write_entry`.
+- `src-tauri/src/capture.rs:377`: `RTF_BASE64_PREFIX` identifica o armazenamento reversível dos bytes RTF em Base64 na coluna TEXT existente.
+- `src-tauri/src/capture.rs:806-886`: `write_entry` publica primeiro `CF_UNICODETEXT`, depois CF_HTML via `formats::Html` (serializador da crate `clipboard-win`, com cabeçalho/offsets em bytes UTF-8) e RTF como bytes no formato registrado. Os formatos ricos são ignorados quando `plain_text=true`; falhas mantêm o fallback Unicode.
+- `src-tauri/src/capture.rs:869-885`: captura nova preserva bytes RTF não UTF-8 com Base64; entradas legadas/importadas continuam aceitas como texto.
+- `src-tauri/src/lib.rs:3427-3432`: salvar como `.rtf` decodifica os bytes originais quando a entrada usa o novo prefixo.
+- `src-tauri/src/lib.rs:2664-2695`: `copy_entry_inner` chama `capture::write_entry` e registra a sequência final do clipboard para impedir recaptura.
 
-**Impacto:** colar uma entrada textual no Word, Outlook, editores HTML ou aplicativos que esperam `CF_HTML`/RTF pode resultar em texto sem formatação. O conteúdo original existe no banco, mas não é oferecido ao aplicativo de destino.
+**Impacto original:** o conteúdo rico era armazenado, mas não era oferecido ao aplicativo de destino. O backend agora publica HTML/RTF junto com Unicode, mantendo o texto simples como fallback.
 
-**Não fazer:** simplesmente voltar a anunciar os campos existentes sem validar sua codificação e estrutura. O formato HTML do Windows (CF_HTML) possui cabeçalho e offsets; não basta publicar uma string HTML arbitrária. O RTF deve preservar bytes/codificação de forma fiel; atualmente o caminho de captura converte o buffer RTF com `String::from_utf8_lossy` (`capture.rs:257-262`), o que merece revisão para não substituir bytes inválidos.
+**Implementação realizada:**
+1. O CF_HTML é escrito pelo serializador `clipboard-win::formats::Html`, que monta o cabeçalho e os offsets de acordo com a implementação da crate; não publicamos HTML cru no formato registrado.
+2. RTF capturado agora é armazenado como Base64 com prefixo interno na coluna TEXT já existente, preservando bytes arbitrários sem migração de schema nem conversão `from_utf8_lossy`. A leitura aceita tanto o novo formato como strings legadas/importadas.
+3. A colagem publica `CF_UNICODETEXT` primeiro e acrescenta HTML/RTF sem limpar os formatos anteriores. Se o registro ou a escrita de um formato rico falhar, o texto Unicode permanece disponível.
+4. A opção existente de texto puro (`plain_text=true`) continua publicando somente Unicode. A exportação `.rtf` decodifica os bytes originais quando disponíveis.
 
-**Proposta técnica:**
-1. Separar representação de texto Unicode, HTML e RTF no modelo de clipboard.
-2. Preservar os bytes originais dos formatos ricos (preferencialmente BLOB/bytes, com migração compatível; avaliar também o legado já armazenado como TEXT).
-3. Criar serializador CF_HTML que calcule corretamente `StartHTML`, `EndHTML`, `StartFragment` e `EndFragment` em bytes UTF-8, incluindo os marcadores de fragmento esperados.
-4. Registrar/publicar o formato `Rich Text Format` usando bytes sem conversão lossily.
-5. Implementar uma ação explícita **Paste as…** para escolher representação original, HTML, RTF ou texto puro; manter `Paste as Plain Text` atual.
-6. Se um formato falhar, publicar fallback Unicode de forma previsível, sem deixar clipboard parcialmente preenchido.
-7. Testar com Word, Outlook, WordPad/alternativa compatível, Chrome/Edge, Firefox, Discord, Notepad e editores de código.
+**Ainda pendente:**
+1. Testar colagem real em Word/Outlook, WordPad ou alternativa, Chrome/Edge, Firefox, Discord e Notepad; verificar prioridade de formato e conteúdo com emoji/acentos/tabelas.
+2. Decidir após esses testes se vale criar uma ação explícita **Paste as…** para HTML/RTF/plain text. O caminho atual já preserva a opção de texto puro existente.
 
-**Critérios de aceite:** copiar texto com negrito, cores, links, listas e tabelas; colar mantendo aparência nos destinos suportados; colar como texto puro sem marcação; preservar caracteres acentuados, emoji e idiomas não latinos; validar RTF grande e HTML com Unicode; não quebrar imagens/arquivos nem a prevenção de recaptura das próprias cópias.
+**Validação automatizada atual:** round-trip de bytes RTF contendo bytes não UTF-8, leitura de RTF legado e rejeição de Base64 malformado; suíte Rust 131/131, `cargo check`, `cargo fmt --check`, `npm test` 10/10, `npm run build`, `git diff --check` e build Tauri Release sem bundle aprovados. O executável isolado foi recompilado após as melhorias de privacidade; veja o SHA-256 atual na seção 23 do histórico técnico. A escrita efetiva no clipboard e a colagem em aplicativos de terceiros ainda exigem teste manual no Windows.
 
 ### 4.2 P0 — busca integral em textos e OCR longos
 
-**Achado confirmado.**
+**Achado confirmado e correção P0 implementada em 12/12/2026.**
 
 Arquivos e pontos relevantes:
 - `src-tauri/src/lib.rs:1141-1160`: `LIST_TEXT_MAX` é 4 KiB; o comentário diz que o restante é carregado sob demanda por `entry_text`.
 - `src-tauri/src/lib.rs:1484-1521`: `entries_now` cria uma projeção leve e corta `text` e `ocr_text` em 4 KiB.
-- `src-tauri/src/lib.rs:2509-2554`: `search_entries` projeta as entradas antes de chamar `search::filtrar`.
+- `src-tauri/src/lib.rs:2515-2575`: `search_entries` agora monta referências às entradas completas, executa a busca antes da projeção e só chama `projeta_entry` nos resultados da página solicitada.
 - `src-tauri/src/lib.rs:2576-2606`: `projeta_entry` também corta texto e OCR em `LIST_TEXT_MAX`.
-- `src-tauri/src/search.rs:91-114`: `BUSCA_MAX` também é 4 KiB e `dobra_campo` corta o campo antes de normalizar.
-- `src-tauri/src/search.rs:116-141`: os campos normalizados e o OCR são montados a partir da entrada já projetada.
-- `src-tauri/src/search.rs:144-179`: cache em memória dos campos normalizados, com limpeza integral quando passa de 6.000 entradas.
+- `src-tauri/src/search.rs:91-197`: `BUSCA_MAX` foi removido; texto e OCR são normalizados integralmente. O cache tem orçamento de 32 MiB e 6.000 entradas; documentos acima do orçamento não são armazenados no cache.
+- `src-tauri/src/search.rs:199-216`: o aquecimento inicial pula documentos acima de 64 KiB, deixando a normalização desses conteúdos para quando houver uma consulta.
+- `src-tauri/src/search.rs:268-310`: `filtrar` recebe referências e devolve referências, evitando clonar todo o conteúdo pesquisável.
 - `src/components/DetailsPane.tsx:229-246`: ao selecionar imagem, a interface busca OCR completo sob demanda.
 - `src-tauri/src/lib.rs:1705-1717`: OCR integral é salvo na entrada; a projeção da lista limita o IPC.
 
-**Impacto:** uma palavra que aparece depois dos primeiros 4 KiB de um texto ou OCR pode não ser encontrada pela busca principal, mesmo que o conteúdo completo esteja armazenado e possa ser exibido no painel de detalhes. Isso é uma limitação funcional concreta, não apenas um limite visual.
+**Impacto original:** uma palavra depois dos primeiros 4 KiB não era encontrada. A limitação foi removida no backend; o limite visual/IPC continua deliberadamente intacto.
 
 **Importante:** não remover `LIST_TEXT_MAX` nem enviar textos integrais para todas as linhas da lista. O corte atual reduz serialização IPC e cópias de memória. A correção deve manter a projeção curta e fazer a pesquisa integral no backend.
 
-**Proposta técnica em etapas:**
-1. Criar uma API interna de busca que receba a consulta e percorra o conteúdo completo armazenado no `Store`, sem projetar/cortar o texto antes da comparação.
-2. Separar claramente `EntrySummary` (payload leve para UI) de `SearchDocument`/conteúdo integral usado apenas no backend.
-3. Normalizar consulta e conteúdo de forma consistente; avaliar normalização Unicode completa (NFD/combining marks) em vez da tabela manual limitada a Latin-1/Latin Extended-A em `search.rs:18-69`.
-4. Preservar o ranking atual: correspondência exata/prefixo/palavra/meio, fixados e recência; OCR pode continuar em uma categoria de relevância inferior.
-5. Medir o custo com histórico no limite configurado, textos grandes e OCR longo.
-6. Só depois decidir se um índice persistente é necessário. Se for usado FTS5, confirmar que a build SQLCipher/SQLite do projeto inclui e habilita FTS5; não assumir isso. Qualquer índice deve permanecer dentro do banco cifrado ou ser reconstruível sem criar cópias em claro.
-7. Adicionar testes com correspondência no byte/caractere após 4 KiB, texto com emoji/acentos, OCR longo, edição de conteúdo e invalidação do cache.
+**Implementação realizada:**
+1. `search_entries` pesquisa as entradas completas enquanto usa referências ao `Store`; não clona o histórico inteiro e não projeta/corta os campos antes da comparação.
+2. A página final continua passando por `projeta_entry`, preservando `LIST_TEXT_MAX = 4 KiB` para texto e OCR no IPC.
+3. `search::filtrar` trabalha com referências, mantém filtro, ranking, fixados, recência e paginação existentes.
+4. O cache de normalização é limitado a 32 MiB/6.000 entradas; um documento que excede o orçamento é pesquisado integralmente, mas não é mantido no cache. O aquecimento inicial ignora documentos maiores que 64 KiB.
+5. Foram adicionados testes para texto após 4 KiB, OCR após 4 KiB com Unicode multibyte, retorno da entrada integral pela filtragem e manutenção do limite de 4 KiB na projeção da lista.
 
-**Critérios de aceite:** a busca encontra termos no final do conteúdo integral; lista e IPC continuam limitados; não há regressão de ordenação, acentos, paginação ou latência; nenhum índice em texto puro é criado fora do SQLCipher.
+**Cuidados e trabalho restante:**
+1. A busca integral ocorre em `spawn_blocking`, mas mantém o mutex do `Store` durante a varredura para evitar clonar textos/OCR longos. Medir se consultas a documentos muito grandes atrasam a captura/persistência; se necessário, evoluir para snapshots compartilhados sem duplicar todo o histórico.
+2. A tabela manual de `fold` continua limitada a Latin-1/Latin Extended-A. Avaliar normalização Unicode completa em uma alteração separada, com testes de equivalência e ranking.
+3. Medir histórico no limite configurado, textos grandes e OCR longo antes de considerar FTS5. Qualquer índice futuro deve permanecer dentro do SQLCipher ou ser reconstruível sem cópias em claro.
+
+**Validação atual:** testes automatizados confirmam correspondência após 4 KiB em texto e OCR, ranking/paginação e limite de 4 KiB da projeção. Testes automatizados completos passaram (Rust 131/131; Node 10/10; `cargo check`, `cargo fmt --check`, `npm run build`, build Tauri Release sem bundle e `git diff --check`). Ainda falta teste manual com o histórico real e medição de latência/bloqueio de captura em textos/OCR excepcionalmente grandes.
 
 ### 4.3 P1 — coleções, pastas e tags
 
@@ -215,18 +220,24 @@ O Raycast oferece `Save as Snippet` a partir de uma entrada de clipboard, confor
 
 ### 4.6 P1 — regras configuráveis de privacidade por aplicativo
 
-**O que já existe:**
-- `src-tauri/src/capture.rs:45-68`: lista de nomes de processos de gerenciadores de senhas ignorados.
-- `src-tauri/src/capture.rs:70-99` (e continuação da função): leitura de marcadores de clipboard que indicam que o conteúdo não deve ser monitorado/incluído no histórico.
-- `src-tauri/src/settings.rs:90-97` e `138-151`: `ignore_password_managers` ligado por padrão, `capture_sensitive` desligado por padrão.
-- `src-tauri/src/lib.rs:4949-4954`: política de configuração é aplicada durante a captura.
-- `src-tauri/src/settings.rs:102-107`: modo offline impede requisições de rede e hover preview é configurável.
+**O que já existia:**
+- `src-tauri/src/capture.rs:46-69`: lista interna de gerenciadores de senhas.
+- `src-tauri/src/capture.rs:74-110`: marcadores de clipboard que pedem para não monitorar/registrar conteúdo.
+- `ignore_password_managers` permanece ligado por padrão e `capture_sensitive` desligado por padrão.
 
-**Lacuna:** não foi encontrada uma lista editável pelo usuário para excluir qualquer processo/aplicativo, equivalente à configuração de Disabled Applications do Raycast. A lista de gerenciadores de senhas é codificada no Rust.
+**Implementação realizada em 12/12/2026:**
+- `src-tauri/src/settings.rs:8`: schema de preferências atualizado para v3; `excluded_apps` é opcional em arquivos antigos e começa vazio.
+- `src-tauri/src/settings.rs:396-419`: nomes são normalizados para `basename.exe`, aceitam nome/caminho, ficam em minúsculas, rejeitam curingas/caracteres inválidos, removem duplicatas e limitam a 128 itens.
+- `src-tauri/src/capture.rs:122-160`: `read_current` recebe a lista e compara o processo dono do clipboard por nome exato, sem substring. As exclusões personalizadas continuam valendo mesmo com `capture_sensitive` ligado.
+- `src-tauri/src/lib.rs:4981-4997`: snapshot das preferências é obtido antes de ler o clipboard; a mudança passa a valer no próximo evento, sem reiniciar.
+- `src/components/SettingsPage.tsx:996-1045`: Configurações → Privacidade tem uma caixa multilinha, uma aplicação por linha, salva ao sair do campo; aceita `app`, `app.exe` ou caminho completo.
+- `src/lib/types.ts:98-112` e `src/lib/i18n.ts:379-393`: tipo e tradução PT-BR adicionados.
 
-**Proposta:** permitir adicionar/remover executáveis/processos em Configurações > Privacidade, com correspondência segura de nome/caminho e regras claras para processos filhos, navegadores e janelas privadas. Manter a política fail-closed para marcadores de conteúdo sensível: uma lista de exclusão customizada não deve substituir os marcadores fornecidos pelo produtor do clipboard.
+**Política de segurança:** a lista personalizada é uma regra explícita do usuário e nunca é ignorada pelo toggle `captureSensitive`. O toggle continua afetando apenas marcadores de conteúdo protegido e a lista interna de gerenciadores de senha. A proteção fail-closed dos marcadores de clipboard não foi alterada. A correspondência é pelo processo que possui o clipboard; não há regra para toda a árvore de processos/filhos.
 
-**Critérios de aceite:** exclusão por processo validada, regra persistente, logs sem conteúdo copiado, mudança de configuração aplicada sem reinício quando seguro, e preferência `captureSensitive` explicitamente separada e com aviso de risco.
+**Validação automatizada:** nomes/caminhos normalizados (inclusive Unicode), comparação exata sem falsos positivos por substring, limite de 128, lista vazia para settings antigos e exclusão customizada mesmo com captura sensível ligada. Suíte Rust 131/131, Node 10/10, `cargo check`, `cargo fmt --check`, build frontend, build Tauri Release sem bundle e `git diff --check` aprovados.
+
+**Teste manual pendente:** adicionar `notepad.exe`, copiar texto no Notepad e confirmar que não entra no histórico; remover a regra e confirmar que a captura volta; repetir com um app real e com `captureSensitive` ligado para confirmar que a exclusão explícita prevalece.
 
 ### 4.7 P2 — indexação e escalabilidade da busca
 
@@ -299,15 +310,17 @@ Para evitar perpetuar conclusões imprecisas:
 
 ### Fase 1 — corrigir fidelidade e busca (P0)
 
-- Implementar formatos ricos de ponta a ponta, com preservação de bytes e fallback.
-- Separar resumo de lista e documento integral de busca.
-- Manter 4 KiB como limite de payload da lista, mas não como limite de conteúdo pesquisável.
-- Adicionar testes de regressão e executar testes manuais em aplicativos Windows reais.
+- [x] Pesquisar texto/OCR integralmente no backend, mantendo 4 KiB como limite de payload da lista.
+- [x] Adicionar testes automatizados para texto/OCR após 4 KiB e para a projeção leve.
+- [ ] Medir latência e impacto do mutex com histórico grande e validar manualmente a busca no aplicativo.
+- [x] Implementar publicação backend de CF_HTML/RTF com fallback Unicode e preservação dos bytes RTF.
+- [ ] Validar colagem real de HTML/RTF em aplicativos Windows e decidir se precisa de seletor explícito de formato.
 
 ### Fase 2 — organização e privacidade (P1)
 
 - Projetar migração SQLCipher para coleções e tags.
-- Implementar regras configuráveis de exclusão por aplicativo.
+- [x] Implementar regras configuráveis de exclusão por aplicativo (até 128 nomes de executáveis).
+- [ ] Validar manualmente exclusão/inclusão em processos Windows reais.
 - Implementar snippets como entidade separada do histórico.
 - Não introduzir sincronização nesta fase.
 
@@ -369,4 +382,4 @@ Fontes oficiais consultadas em 11/12/2026:
 
 ---
 
-**Resultado desta rodada:** auditoria e roteiro documentados. Nenhum código de produção foi alterado; este arquivo é o único arquivo novo intencional desta tarefa. As alterações preexistentes listadas na seção 2 foram preservadas.
+**Resultado da auditoria original:** comparação, achados e roteiro registrados. **Atualização de 12/12/2026:** primeira melhoria P0 de busca integral implementada e testada; a publicação dos formatos ricos HTML/RTF e as fases P1/P2 continuam pendentes. A implementação está local e não foi publicada nesta rodada.

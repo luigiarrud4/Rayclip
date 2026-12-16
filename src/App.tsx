@@ -1365,6 +1365,22 @@ export default function App() {
     }
     if (selected.kind === "image") {
       list.push({
+        id: "copy-image-path",
+        label: t("Copy as Path"),
+        icon: <CopyIcon size={15} />,
+        run: async () => {
+          setPanelOpen(false);
+          await attempt(
+            t("Copy as Path"),
+            async () => {
+              const path = await api.exportImagePath(selected.id);
+              await api.copyText(`"${path}"`);
+            },
+            t("Image path copied")
+          );
+        },
+      });
+      list.push({
         id: "open-preview",
         label: t("Open Preview"),
         icon: <ExpandIcon size={15} />,
@@ -1461,7 +1477,7 @@ export default function App() {
       });
     }
     return list;
-  }, [selected, paste, copy, copyLinkText, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit]);
+  }, [selected, paste, copy, copyLinkText, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit, attempt]);
 
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {

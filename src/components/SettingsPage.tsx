@@ -198,6 +198,7 @@ export function SettingsPage({
   const [toast, setToast] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
   const [accentDraft, setAccentDraft] = useState("#4FA3F8");
   const [menuDraft, setMenuDraft] = useState("");
+  const [excludedAppsDraft, setExcludedAppsDraft] = useState("");
   const [customTarget, setCustomTarget] = useState<"background" | "panel" | "text" | "accent" | "menu" | "border">("panel");
   const [restartPrompt, setRestartPrompt] = useState(false);
   const [restartingExplorer, setRestartingExplorer] = useState(false);
@@ -335,7 +336,10 @@ export function SettingsPage({
   );
 
   useEffect(() => {
-    void api.getSettings().then(setCfg);
+    void api.getSettings().then((settings) => {
+      setCfg(settings);
+      setExcludedAppsDraft((settings.excludedApps ?? []).join("\n"));
+    });
     void api.systemStatus().then(setSys);
   }, []);
 
@@ -1005,6 +1009,33 @@ export function SettingsPage({
                 onChange={(v) => void update({ ignorePasswordManagers: v })}
               />
             </Field>
+            <div className="privacy-app-exclusions">
+              <div className="field-title">{t("Never capture from these apps")}</div>
+              <div className="field-desc">
+                {t("One executable per line. You can enter a name, .exe or full path.")}
+              </div>
+              <textarea
+                className="settings-app-exclusions"
+                rows={4}
+                spellCheck={false}
+                value={excludedAppsDraft}
+                placeholder={t("notepad.exe\nmy-editor.exe")}
+                onChange={(event) => setExcludedAppsDraft(event.target.value)}
+                onBlur={() => {
+                  const names = excludedAppsDraft
+                    .split(/\r?\n/)
+                    .map((name) => name.trim())
+                    .filter(Boolean);
+                  if (names.join("\n") !== (cfg.excludedApps ?? []).join("\n")) {
+                    void update({ excludedApps: names });
+                  }
+                }}
+              />
+              <div className="field-desc">
+                {t("These exclusions always apply, even when protected-content capture is enabled. Maximum 128 apps.")}
+              </div>
+              <div className="field-desc">{t("Changes are saved when you leave this field.")}</div>
+            </div>
             <Field
               title={t("Also capture passwords & protected content")}
               desc={t(

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Versão atual do arquivo de configuração (ver `Settings::migrate`).
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
 
 // A file written before schema versioning has no `schema` key. Do not let the
 // struct-level serde default fill it with the CURRENT version, or migrations
@@ -89,6 +89,9 @@ pub struct Settings {
     pub replace_win_v: bool,
     /// Ignorar conteúdo vindo de gerenciadores de senha.
     pub ignore_password_managers: bool,
+    /// Executáveis que nunca devem ser registrados, independentemente de
+    /// `capture_sensitive`. Armazena nomes normalizados no formato `app.exe`.
+    pub excluded_apps: Vec<String>,
     /// Guardar **também** o que os apps pedem para não guardar (gerenciadores
     /// de senha, abas anônimas/protegidas do navegador, cópias marcadas como
     /// sigilosas). Desligado por padrão: o padrão seguro é não guardar.
@@ -146,6 +149,7 @@ impl Default for Settings {
             retention_days: 0,
             replace_win_v: true,
             ignore_password_managers: true,
+            excluded_apps: Vec::new(),
             capture_sensitive: false,
             ocr_enabled: true,
             link_previews: true,
@@ -255,6 +259,11 @@ impl Settings {
             self.bg_opacity = 0.55;
             self.schema = 2;
         }
+        // v3: lista de processos excluídos configurável pelo usuário.
+        // Campo ausente em settings antigos recebe Vec::new() via serde default.
+        if self.schema < 3 {
+            self.schema = 3;
+        }
         if self
             .in_app_keys
             .delete
@@ -331,6 +340,14 @@ impl Settings {
         }
         self.max_entries = self.max_entries.clamp(50, 20_000);
         self.retention_days = self.retention_days.min(3650);
+        let mut vistos = std::collections::HashSet::new();
+        self.excluded_apps = self
+            .excluded_apps
+            .into_iter()
+            .filter_map(|name| normalize_excluded_app(&name))
+            .filter(|name| vistos.insert(name.clone()))
+            .take(128)
+            .collect();
         self.in_app_keys = self.in_app_keys.sanitized();
         const THEMES: [&str; 6] = ["dark", "light", "midnight", "nord", "rose", "custom"];
         if !THEMES.contains(&self.theme.as_str()) {
@@ -372,6 +389,28 @@ impl Settings {
         self.sane();
         self
     }
+}
+
+/// Canonicaliza um nome de executável informado nas preferências. Aceita
+/// `app`, `app.exe` ou um caminho completo, mas armazena apenas o basename.
+/// Não aceita curingas nem caracteres de caminho depois da extração.
+pub fn normalize_excluded_app(value: &str) -> Option<String> {
+    let value = value.trim().trim_matches('"').trim();
+    let base = value.rsplit(['\\', '/']).next()?.trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return None;
+    }
+    let mut name = base.to_lowercase();
+    if !name
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    {
+        return None;
+    }
+    if !name.ends_with(".exe") {
+        name.push_str(".exe");
+    }
+    (name.len() <= 128 && name != ".exe").then_some(name)
 }
 
 #[cfg(test)]
@@ -434,7 +473,7 @@ mod testes {
         };
         velho.migrate();
         assert!((velho.bg_opacity - 0.55).abs() < f64::EPSILON);
-        assert_eq!(velho.schema, 2);
+        assert_eq!(velho.schema, 3);
     }
 
     #[test]
@@ -497,10 +536,59 @@ mod testes {
     #[test]
     fn captura_sigilosa_vem_desligada_e_aceita_settings_antigo() {
         assert!(!Settings::default().capture_sensitive);
+        assert!(Settings::default().excluded_apps.is_empty());
         // settings.json gravado antes deste campo existir continua valendo.
         let antigo = r#"{"showHotkey":"Alt+Space","maxEntries":500}"#;
         let cfg: Settings = serde_json::from_str(antigo).unwrap();
         assert!(!cfg.capture_sensitive);
+        assert!(cfg.excluded_apps.is_empty());
+    }
+
+    #[test]
+    fn schema_dois_migra_para_lista_de_exclusoes_vazia() {
+        let mut cfg: Settings = serde_json::from_str(r#"{"schema":2,"maxEntries":500}"#).unwrap();
+        cfg.migrate();
+        let cfg = cfg.sanitized();
+        assert_eq!(cfg.schema, 3);
+        assert!(cfg.excluded_apps.is_empty());
+    }
+
+    #[test]
+    fn exclusoes_de_apps_sao_normalizadas_deduplicadas_e_validadas() {
+        let cfg = Settings {
+            excluded_apps: vec![
+                r#" C:\Program Files\Editor\EDITOR.EXE "#.into(),
+                "editor".into(),
+                "notepad.exe".into(),
+                "bad*.exe".into(),
+                "".into(),
+                "x".repeat(129),
+            ],
+            ..Settings::default()
+        }
+        .sanitized();
+
+        assert_eq!(cfg.excluded_apps, ["editor.exe", "notepad.exe"]);
+        assert_eq!(
+            normalize_excluded_app("C:/Apps/Code.EXE"),
+            Some("code.exe".into())
+        );
+        assert_eq!(normalize_excluded_app("chrome"), Some("chrome.exe".into()));
+        assert_eq!(
+            normalize_excluded_app("C:/Apps/Éditor.exe"),
+            Some("éditor.exe".into())
+        );
+        assert_eq!(normalize_excluded_app("chrome*"), None);
+    }
+
+    #[test]
+    fn lista_de_apps_excluidos_tem_limite_de_128_itens() {
+        let cfg = Settings {
+            excluded_apps: (0..140).map(|i| format!("app{i}.exe")).collect(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.excluded_apps.len(), 128);
     }
 
     #[test]

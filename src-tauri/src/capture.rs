@@ -1,6 +1,7 @@
 //! Reading/writing the Windows clipboard and turning it into `Entry` records.
 
 use crate::store::Entry;
+use base64::Engine as _;
 use clipboard_win::{formats, Clipboard, Getter, Setter};
 use image::GenericImageView;
 use std::collections::hash_map::DefaultHasher;
@@ -118,9 +119,31 @@ fn is_ignored_app(app: &str) -> bool {
     IGNORED_APPS.iter().any(|a| low.contains(a))
 }
 
+/// Exclusão configurada pelo usuário: comparação exata do nome do executável,
+/// sem confundir `editor.exe` com `editor-helper.exe`.
+fn is_excluded_app(app: &str, excluded_apps: &[String]) -> bool {
+    let Some(name) = crate::settings::normalize_excluded_app(app) else {
+        return false;
+    };
+    excluded_apps
+        .iter()
+        .any(|excluded| excluded.eq_ignore_ascii_case(&name))
+}
+
+fn should_ignore_app(
+    app: &str,
+    ignore_password_managers: bool,
+    capture_sensitive: bool,
+    excluded_apps: &[String],
+) -> bool {
+    is_excluded_app(app, excluded_apps)
+        || (ignore_password_managers && !capture_sensitive && is_ignored_app(app))
+}
+
 pub fn read_current(
     ignore_password_managers: bool,
     capture_sensitive: bool,
+    excluded_apps: &[String],
 ) -> Result<Option<Captured>, ()> {
     // Falha ao abrir o clipboard pode ser apenas contenção temporária. O watcher
     // precisa distinguir isso de um formato vazio/ignorado para poder tentar de novo.
@@ -132,11 +155,16 @@ pub fn read_current(
     if !capture_sensitive && is_sensitive() {
         return Ok(None);
     }
-    if ignore_password_managers && !capture_sensitive {
-        if let Some(app) = crate::win32::clipboard_owner_process() {
-            if is_ignored_app(&app) {
-                return Ok(None);
-            }
+    if let Some(app) = crate::win32::clipboard_owner_process() {
+        // Exclusões explícitas do usuário sempre prevalecem, inclusive quando
+        // a opção de capturar conteúdo protegido está ligada.
+        if should_ignore_app(
+            &app,
+            ignore_password_managers,
+            capture_sensitive,
+            excluded_apps,
+        ) {
+            return Ok(None);
         }
     }
 
@@ -258,7 +286,7 @@ pub fn read_current(
                 formats::RawData(fmt.get())
                     .read_clipboard(&mut buf)
                     .ok()
-                    .map(|_| String::from_utf8_lossy(&buf).into_owned())
+                    .map(|_| encode_rtf_bytes(&buf))
             });
             return Ok(Some(Captured::Text {
                 text: trimmed.to_string(),
@@ -373,6 +401,7 @@ const GIF_MAX: u64 = 20 * 1024 * 1024;
 const MAX_FILE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RICH_TEXT_BYTES: usize = 8 * 1024 * 1024;
+const RTF_BASE64_PREFIX: &str = "rayclip:rtf-base64:";
 /// Limites contra imagens comprimidas/clipboard que expandem para vários GB
 /// ao decodificar. O renderer e o OCR também precisam manter memória previsível.
 const IMAGE_MAX: usize = 64 * 1024 * 1024;
@@ -828,20 +857,108 @@ pub fn write_entry(entry: &Entry, image: Option<&[u8]>, plain_text: bool) -> Res
     formats::Unicode
         .write_clipboard(&text)
         .map_err(|e| e.to_string())?;
-    // Para entradas de texto, publica somente CF_UNICODETEXT. Reemitir HTML/RTF
-    // capturados pode entregar ao destino um formato rico incompleto ou
-    // incompatível (RTF original pode nem ser UTF-8); vários aplicativos dão
-    // prioridade a esses formatos e deixam de colar, embora o texto Unicode
-    // esteja íntegro. Aspas, barras, acentos, símbolos e quebras de linha devem
-    // ser dados literais, nunca reinterpretados como marcação.
-    // `html`/`rtf` continuam armazenados na entrada para eventual uso futuro,
-    // mas não são anunciados no clipboard até existir serialização segura.
+    if !plain_text {
+        // `formats::Html` usa o serializador CF_HTML da própria clipboard-win:
+        // gera cabeçalho e offsets em bytes UTF-8 e publica sem limpar o texto
+        // Unicode que já foi colocado no clipboard.
+        if let Some(html) = entry.html.as_deref().filter(|html| !html.is_empty()) {
+            if html.len() <= MAX_RICH_TEXT_BYTES {
+                match formats::Html::new() {
+                    Some(format) => {
+                        if let Err(error) = format.write_clipboard(&html) {
+                            crate::log(&format!("clipboard: HTML rico nao publicado: {error}"));
+                        }
+                    }
+                    None => crate::log("clipboard: formato HTML nao pode ser registrado"),
+                }
+            } else {
+                crate::log("clipboard: HTML rico excede o limite de 8 MiB");
+            }
+        }
+
+        // RTF é binário no clipboard. Capturas novas guardam os bytes em Base64
+        // dentro da coluna TEXT para não exigir migração do SQLCipher; entradas
+        // antigas/importadas continuam aceitas como texto legado.
+        if let Some(rtf) = entry.rtf.as_deref().filter(|rtf| !rtf.is_empty()) {
+            if let Some(bytes) = decode_rtf_bytes(rtf) {
+                if bytes.len() <= MAX_RICH_TEXT_BYTES {
+                    if let Some(format) = clipboard_win::raw::register_format("Rich Text Format") {
+                        if let Err(error) =
+                            clipboard_win::raw::set_without_clear(format.get(), &bytes)
+                        {
+                            crate::log(&format!("clipboard: RTF rico nao publicado: {error}"));
+                        }
+                    } else {
+                        crate::log("clipboard: formato RTF nao pode ser registrado");
+                    }
+                } else {
+                    crate::log("clipboard: RTF rico excede o limite de 8 MiB");
+                }
+            } else {
+                crate::log("clipboard: RTF armazenado invalido; mantendo fallback Unicode");
+            }
+        }
+    }
     Ok(())
+}
+
+fn encode_rtf_bytes(bytes: &[u8]) -> String {
+    format!(
+        "{RTF_BASE64_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// Recupera bytes RTF sem perda. Strings sem o prefixo são dados legados ou
+/// importados em UTF-8 e são mantidos literalmente para compatibilidade.
+pub fn decode_rtf_bytes(value: &str) -> Option<Vec<u8>> {
+    if let Some(encoded) = value.strip_prefix(RTF_BASE64_PREFIX) {
+        let max_encoded = MAX_RICH_TEXT_BYTES.div_ceil(3) * 4;
+        if encoded.len() > max_encoded {
+            return None;
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_RICH_TEXT_BYTES)
+    } else {
+        (value.len() <= MAX_RICH_TEXT_BYTES).then(|| value.as_bytes().to_vec())
+    }
 }
 
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn rtf_preserva_bytes_nao_utf8_e_le_entradas_legadas() {
+        let original: &[u8] = &[0x7b, 0x5c, 0x72, 0x74, 0x66, 0x31, 0x80, 0xff, 0x7d];
+        let encoded = encode_rtf_bytes(original);
+        assert!(encoded.starts_with(RTF_BASE64_PREFIX));
+        assert_eq!(decode_rtf_bytes(&encoded).as_deref(), Some(original));
+
+        let legado = r"{\rtf1 texto legado}";
+        assert_eq!(decode_rtf_bytes(legado).as_deref(), Some(legado.as_bytes()));
+        assert!(decode_rtf_bytes("rayclip:rtf-base64:!!!").is_none());
+    }
+
+    #[test]
+    fn exclusao_de_app_e_exata_e_case_insensitive() {
+        let excluidos = vec!["notepad.exe".to_string(), "code.exe".to_string()];
+        assert!(is_excluded_app("NOTEPAD.EXE", &excluidos));
+        assert!(is_excluded_app(r"C:\Apps\Code.exe", &excluidos));
+        assert!(!is_excluded_app("notepad-helper.exe", &excluidos));
+        assert!(!is_excluded_app("chrome.exe", &excluidos));
+    }
+
+    #[test]
+    fn exclusao_personalizada_nao_e_bypassada_por_captura_sensivel() {
+        let excluidos = vec!["banking.exe".to_string()];
+        assert!(should_ignore_app("banking.exe", false, true, &excluidos));
+        assert!(should_ignore_app("Bitwarden.exe", true, false, &[]));
+        assert!(!should_ignore_app("Bitwarden.exe", true, true, &[]));
+        assert!(!should_ignore_app("notepad.exe", true, false, &[]));
+    }
 
     #[test]
     fn limita_dimensoes_antes_de_decodificar_gif() {

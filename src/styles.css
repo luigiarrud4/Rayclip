@@ -1152,6 +1152,30 @@ video.link-cover {
 .field-control {
   flex-shrink: 0;
 }
+.privacy-app-exclusions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--fg-5);
+}
+.settings-app-exclusions {
+  display: block;
+  width: 100%;
+  min-height: 76px;
+  padding: 8px 10px;
+  resize: vertical;
+  border: 1px solid var(--fg-10);
+  border-radius: 7px;
+  outline: none;
+  color: var(--color-text-primary);
+  background: var(--color-surface-input-field);
+  font: 11.5px/1.55 var(--font-mono);
+}
+.settings-app-exclusions:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
 .settings-hint {
   margin-top: 14px;
   font-size: 11.5px;

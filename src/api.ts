@@ -121,6 +121,9 @@ export const pasteMany = (ids: string[], plainText: boolean, keepOpen: boolean) 
   invoke<number>("paste_many", { ids, plainText, keepOpen });
 export const saveImageAs = (id: string, format: string) =>
   invoke<string | null>("save_image_as", { id, format });
+/** Materializa uma cópia sem criptografia em exports/ e devolve seu caminho. */
+export const exportImagePath = (id: string) =>
+  invoke<string>("export_image_path", { id });
 /** "Save as…" para qualquer entrada (imagem, texto, link, arquivo). */
 export const saveEntryAs = (id: string, format: string) =>
   invoke<string | null>("save_entry_as", { id, format });

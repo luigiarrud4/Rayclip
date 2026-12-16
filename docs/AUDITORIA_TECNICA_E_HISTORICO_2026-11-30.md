@@ -366,3 +366,58 @@ Ao corrigir um novo problema, acrescentar uma entrada com **data, sintoma, causa
 - **Validação automatizada após adicionar `--progress`:** Rust **121/121**; `npm test` **10/10**; `npm run build` aprovado (46 módulos); `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` e `git diff --check` aprovados.
 - **Build Release isolada:** `npm run tauri -- build --no-bundle` concluída em `src-tauri/target/rayclip-downloader-test-20261209/release/rayclip.exe` (13.194.752 bytes; SHA-256 `CEBEBC19558E5F5476825BEAF08DCAC3A330921169FCE878966CD3888FE3EFF9`). O target separado evitou sobrescrever a instalação/instância atual. O linker emitiu somente a mensagem informativa de criação da import library da DLL; a build terminou com sucesso.
 - **Limite do teste:** as seis transferências foram executadas diretamente pelo yt-dlp/FFmpeg com argumentos equivalentes ao backend, não pelo clique na janela do Rayclip. A build isolada está pronta, mas ainda não foi aberta porque a instância atual (PID `40356`) foi preservada; falta validar a barra pela interface. Nenhuma publicação foi feita; a release permanece v0.1.78.
+
+## 21. Busca integral em textos e OCR longos (12/12/2026)
+
+- **Base:** versão `v0.1.79`, publicada no GitHub. A árvore rastreada estava limpa antes desta implementação; os artefatos locais `.work/` e `home=C#/` foram preservados e permanecem excluídos apenas por `.git/info/exclude`.
+- **Problema confirmado:** `search_entries` criava a projeção leve (`projeta_entry`) antes de chamar `search::filtrar`, e `search.rs` ainda aplicava `BUSCA_MAX = 4 KiB`. Uma palavra no final de texto/OCR longo não era localizada.
+- **Correção no backend:** `search_entries` agora cria referências às entradas completas do `Store`, aplica filtro/ranking/paginação sobre o conteúdo integral e só depois projeta os itens da página com `projeta_entry`. `search::filtrar` recebe e devolve referências; não clona o histórico completo nem os campos HTML/RTF.
+- **Limite de IPC preservado:** `LIST_TEXT_MAX` continua em 4 KiB. `entries_now` e `projeta_entry` continuam enviando texto/OCR curtos à interface; o conteúdo integral segue sendo carregado sob demanda pelo painel de detalhes.
+- **Cache de normalização:** orçamento máximo de 32 MiB e 6.000 entradas. Campos acima do orçamento continuam pesquisáveis na consulta atual, mas não são mantidos no cache. O aquecimento em segundo plano ignora documentos cuja soma dos campos pesquisáveis ultrapassa 64 KiB, evitando dobrar textos grandes durante a inicialização.
+- **Concorrência:** a busca roda em `spawn_blocking`, mas mantém o mutex do `Store` durante a varredura para usar referências sem duplicar textos/OCR grandes. Isso evita cópias adicionais do histórico, porém deve ser medido com conteúdos excepcionalmente grandes para confirmar que captura/persistência não ficam esperando tempo excessivo pelo lock.
+- **Testes adicionados:** termo em texto após 4 KiB; termo em OCR após 4 KiB com Unicode multibyte; filtragem devolve a entrada completa; projeção da lista continua cortando texto/OCR em 4 KiB.
+- **Validação automatizada:** `cargo test --manifest-path src-tauri/Cargo.toml --lib` — **125/125**; `cargo check --manifest-path src-tauri/Cargo.toml` — aprovado; `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check` — aprovado; `npm test` — **10/10**; `npm run build` — TypeScript/Vite aprovados (46 módulos); `git diff --check` — aprovado.
+- **Avisos dos testes:** mensagens SQLCipher `hmac check failed` aparecem nos casos que testam deliberadamente uma chave incorreta; os testes correspondentes passaram. Não são falhas da suíte.
+- **Limitações ainda abertas:** a função `fold` continua com a tabela manual de Latin-1/Latin Extended-A; normalização Unicode completa deve ser avaliada separadamente. Ainda não foi feito teste manual no Rayclip com texto copiado de aplicativos reais nem benchmark de latência/lock com o maior histórico configurado.
+- **Publicação:** implementação local após `v0.1.79`; nenhum commit, push ou nova release nesta rodada.
+
+## 22. Publicação de formatos ricos HTML/RTF no clipboard (12/12/2026)
+
+- **Problema confirmado:** `capture::write_entry` publicava somente `CF_UNICODETEXT`, embora HTML/RTF já fossem capturados e persistidos. O HTML exige CF_HTML com cabeçalho/offsets; RTF é um fluxo de bytes e não deve passar por `String::from_utf8_lossy`.
+- **HTML:** a escrita usa `clipboard_win::formats::Html`, que serializa o fragmento no formato registrado `HTML Format` e gera o cabeçalho CF_HTML com offsets calculados em bytes UTF-8. O formato é acrescentado sem limpar `CF_UNICODETEXT`.
+- **RTF sem perda:** novas capturas codificam os bytes originais em Base64 com prefixo `rayclip:rtf-base64:` na coluna `rtf` (TEXT) já existente. Isso preserva bytes não UTF-8 sem migração do schema SQLCipher. Entradas legadas/importadas sem o prefixo continuam sendo interpretadas literalmente como bytes UTF-8 armazenados.
+- **Colagem:** `write_entry` publica Unicode primeiro e acrescenta HTML e RTF com setters que não limpam o clipboard. Se HTML/RTF falhar, o texto Unicode continua disponível. `plain_text=true` ignora ambos e mantém o comportamento de texto puro. Arquivos e imagens seguem seus fluxos próprios.
+- **Exportação:** salvar como `.rtf` decodifica o prefixo Base64 para gravar os bytes originais; entradas antigas continuam compatíveis.
+- **Testes adicionados:** round-trip de bytes RTF contendo `0x80` e `0xFF`, leitura de string RTF legada e rejeição de Base64 malformado.
+- **Validação:** suíte Rust **126/126**; `cargo check` aprovado; `cargo fmt --check` aprovado após formatação localizada; `npm test` **10/10**; `npm run build` aprovado (46 módulos); `git diff --check` aprovado. O build/test Rust compila o caminho Win32, mas não substitui teste real do clipboard.
+- **Build Release isolada (primeira compilação P0):** `npm run tauri -- build --no-bundle` concluiu no caminho `src-tauri/target/rich-clipboard-check/release/rayclip.exe` (13.216.768 bytes; SHA-256 `F9C4C85FD4F4F79F08BD459FE3C1957047E93690D7EEE875AE54D505082F944D`). Esse executável foi posteriormente substituído pelo build mais recente da seção 23; o hash acima é apenas o registro histórico do primeiro build P0.
+- **Teste manual pendente:** colar conteúdos com formatação, links, listas, tabelas, acentos e emoji em Word/Outlook, WordPad ou alternativa, Chrome/Edge, Firefox, Discord e Notepad. Confirmar prioridade de CF_HTML/RTF, fallback Unicode, opção plain text e ausência de recaptura das próprias cópias.
+- **Limitações:** RTF antigo já armazenado após `String::from_utf8_lossy` não pode recuperar os bytes que foram substituídos; a nova captura preserva os bytes a partir desta versão. O seletor explícito `Paste as…` fica para decisão após os testes manuais; a opção plain text atual continua disponível.
+- **Publicação:** implementação local depois de `v0.1.79`; sem commit, push ou release nesta rodada.
+
+## 23. Exclusões configuráveis por aplicativo (12/12/2026)
+
+- **Objetivo:** permitir que o usuário exclua processos próprios (além da lista fixa de gerenciadores de senha) sem alterar os marcadores de privacidade do Windows.
+- **Configuração:** `Settings.excluded_apps` foi adicionado ao `settings.json`; schema atualizado de 2 para 3. Arquivos antigos recebem lista vazia. O padrão continua sem exclusões personalizadas.
+- **Normalização:** até 128 nomes; aceita `app`, `app.exe` e caminho completo; extrai apenas o basename, converte para minúsculas, acrescenta `.exe` quando ausente, remove duplicatas e rejeita curingas/caracteres inválidos/nomes acima de 128 caracteres.
+- **Aplicação:** `capture::read_current` recebe snapshot da lista e compara exatamente com o nome do processo dono do clipboard, sem substring. Uma regra personalizada sempre prevalece, mesmo se `capture_sensitive=true`. A lista interna de password managers e os marcadores do clipboard permanecem separados; o toggle `capture_sensitive` continua afetando somente esses mecanismos existentes.
+- **Interface:** Configurações → Privacidade tem caixa multilinha, uma aplicação por linha; aceita nome, `.exe` ou caminho completo e salva ao perder o foco. A mudança entra em vigor no próximo evento de clipboard, sem reiniciar.
+- **Testes adicionados:** canonicalização de nome/caminho, rejeição de wildcard, deduplicação, limite de 128, comparação exata/case-insensitive sem falso positivo por substring e confirmação de que regra customizada não é bypassada pelo toggle de captura sensível.
+- **Validação automatizada:** Rust **131/131**; `cargo check` aprovado; `cargo fmt --check` aprovado após formatação localizada; Node **10/10**; `npm run build` aprovado (46 módulos); `git diff --check` aprovado.
+- **Limitação:** a comparação usa o processo que é dono do clipboard, não toda a árvore de processos. Se o Windows não permitir identificar o owner, a regra por app não pode ser aplicada naquele evento; os marcadores de privacidade continuam ativos.
+- **Teste manual pendente:** configurar `notepad.exe`, copiar texto no Notepad e confirmar ausência no histórico; remover a regra e confirmar captura normal; testar uma exclusão personalizada com `captureSensitive` ligado.
+- **Build Release isolada:** `npm run tauri -- build --no-bundle` concluída em `src-tauri/target/rich-clipboard-check/release/rayclip.exe` (13.222.912 bytes; SHA-256 `DCF139668E2C26BCD955C96FEBFD7A719231D52CF54F618E9923D8C9A16D9825`). O target isolado preservou o executável publicado e a instalação existente; o build terminou com sucesso.
+- **Instância preservada:** já havia um Rayclip `v0.1.79` ativo em `src-tauri/target/release/rayclip.exe` (PID 38756). Não foi fechado nem substituído. O executável isolado não foi aberto para evitar conflito com o mutex de instância única e interrupção da sessão em uso.
+- **Publicação:** código e documentação locais após `v0.1.79`; nenhum commit, push ou release nesta rodada.
+
+## 24. Copiar imagem como caminho (15/12/2026)
+
+- **Objetivo:** pelo menu de botão direito de uma imagem, copiar um caminho de arquivo que outros aplicativos possam abrir e enviar.
+- **Interface:** adicionada a ação `Copiar como caminho` ao menu de contexto das entradas do tipo imagem. Ao acioná-la, a interface pede a exportação ao backend e copia o caminho entre aspas duplas (`"C:\\...\\imagem.png"`) para o clipboard, pronto para uso em comandos e campos que interpretam caminhos com espaços.
+- **Exportação:** `export_image_path` lê os bytes já descriptografados do BLOB SQLCipher e grava uma cópia normal em `<dados do Rayclip>/exports/`, preservando os bytes PNG/GIF originais, transparência e animação. O nome inclui parte do ID da entrada para evitar colisões.
+- **Persistência e segurança:** o histórico original permanece criptografado. A cópia em `exports/` fica sem criptografia e persiste entre reinicializações; não é removida pela limpeza de temporários de arrasto. O usuário pode apagar os arquivos exportados quando não precisar mais deles.
+- **Validação automatizada:** `cargo check --manifest-path src-tauri/Cargo.toml` aprovado; Rust **131/131**; `npm test` **10/10**; `npm run build` aprovado (TypeScript/Vite, 46 módulos); `git diff --check` sem erros de whitespace.
+- **Teste manual pendente:** abrir o menu com botão direito em uma imagem PNG e em um GIF, acionar `Copiar como caminho`, colar o texto no Explorer e anexar/abrir o arquivo em outro aplicativo. Confirmar que a cópia continua disponível após reiniciar o Rayclip.
+- **Publicação:** implementação local após `v0.1.79`; nenhum commit, push ou release nesta rodada.
+
+---

@@ -379,6 +379,13 @@ Object.assign(PT, {
   "Ignore password managers": "Ignorar gerenciadores de senha",
   "Never record content copied from 1Password, Bitwarden, KeePass…":
     "Nunca registra o que é copiado do 1Password, Bitwarden, KeePass…",
+  "Never capture from these apps": "Nunca capturar destes aplicativos",
+  "One executable per line. You can enter a name, .exe or full path.":
+    "Um executável por linha. Você pode informar o nome, .exe ou o caminho completo.",
+  "These exclusions always apply, even when protected-content capture is enabled. Maximum 128 apps.":
+    "Estas exclusões sempre valem, mesmo quando a captura de conteúdo protegido está ativada. Máximo de 128 aplicativos.",
+  "Changes are saved when you leave this field.": "As alterações são salvas ao sair deste campo.",
+  "notepad.exe\nmy-editor.exe": "notepad.exe\nmeu-editor.exe",
   "Also capture passwords & protected content": "Capturar também senhas e conteúdo protegido",
   "Keeps what apps ask us not to record: password-manager copies, private/incognito browser windows and clipboard items marked as secret. Off by default.":
     "Mantém o que os apps pedem para não registrar: cópias de gerenciador de senha, janelas anônimas/privadas do navegador e itens marcados como secretos. Desligado por padrão.",
@@ -568,6 +575,8 @@ Object.assign(PT, {
   "Entry saved": "Entrada salva",
   "Could not save — {msg}": "Não foi possível salvar — {msg}",
   "Copy Color as…": "Copiar cor como…",
+  "Copy as Path": "Copiar como caminho",
+  "Image path copied": "Caminho da imagem copiado",
   "Copied {label} to clipboard": "{label} copiado para o clipboard",
   "Copy failed — {msg}": "Falha ao copiar — {msg}",
   "Delete Recent Entries…": "Apagar entradas recentes…",

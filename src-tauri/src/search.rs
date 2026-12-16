@@ -88,15 +88,17 @@ pub fn matches_filter(e: &Entry, filter: &str) -> bool {
     }
 }
 
-/// Quanto de cada campo entra na busca. É o mesmo corte da projeção que ia por
-/// IPC (4 KB): procurar além disso nunca funcionou, nem antes nem agora.
-const BUSCA_MAX: usize = 4 * 1024;
+/// Limite de memória para os campos normalizados mantidos em cache. Conteúdos
+/// maiores continuam pesquisáveis, mas são normalizados sob demanda em vez de
+/// duplicarem indefinidamente a memória do processo.
+const CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const CACHE_MAX_ENTRIES: usize = 6000;
+const CACHE_WARM_MAX_ENTRY_BYTES: usize = 64 * 1024;
 
 /// Campos já dobrados (minúsculos, sem acento) de uma entrada.
 ///
-/// Dobrar 1.683 entradas custava **198 ms por consulta** — inaceitável a cada
-/// tecla. Aqui o resultado fica em cache: a varredura passa a ser só
-/// `contains` sobre ~1 KB por campo.
+/// A normalização fica em cache dentro de um orçamento global de memória; campos
+/// grandes continuam pesquisáveis sem exigir uma segunda cópia permanente.
 struct Campos {
     /// Assinatura de todos os campos usados na busca. Renomear ou concluir OCR
     /// não altera necessariamente `created_at`/`hash` do conteúdo.
@@ -106,11 +108,7 @@ struct Campos {
 }
 
 fn dobra_campo(txt: &str) -> String {
-    if txt.len() <= BUSCA_MAX {
-        fold(txt)
-    } else {
-        fold(crate::cut_utf8_pub(txt, BUSCA_MAX))
-    }
+    fold(txt)
 }
 
 fn monta_campos(e: &Entry) -> Campos {
@@ -141,30 +139,65 @@ fn stamp_campos(e: &Entry) -> u64 {
     h.finish()
 }
 
-fn cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Campos>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+struct CacheBusca {
+    mapa: std::collections::HashMap<String, std::sync::Arc<Campos>>,
+    bytes: usize,
+}
+
+fn cache() -> &'static std::sync::Mutex<CacheBusca> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CacheBusca>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CacheBusca {
+            mapa: std::collections::HashMap::new(),
+            bytes: 0,
+        })
+    })
+}
+
+fn tamanho_campos(c: &Campos) -> usize {
+    c.visiveis.iter().map(String::len).sum::<usize>() + c.ocr.as_ref().map_or(0, String::len)
 }
 
 /// Campos dobrados da entrada, do cache quando possível.
 fn campos(e: &Entry) -> std::sync::Arc<Campos> {
     let stamp = stamp_campos(e);
-    if let Ok(mapa) = cache().lock() {
-        if let Some(c) = mapa.get(&e.id) {
+    if let Ok(cache) = cache().lock() {
+        if let Some(c) = cache.mapa.get(&e.id) {
             if c.stamp == stamp {
                 return c.clone();
             }
         }
     }
     let novo = std::sync::Arc::new(monta_campos(e));
-    if let Ok(mut mapa) = cache().lock() {
-        // Limite de segurança: histórico gigante não pode inflar a memória.
-        if mapa.len() > 6000 {
-            mapa.clear();
+    let bytes = tamanho_campos(&novo);
+    // Um documento individual maior que o orçamento não entra no cache. Ele
+    // ainda é pesquisado integralmente nesta consulta, sem cópia persistente.
+    if bytes > CACHE_MAX_BYTES {
+        if let Ok(mut cache) = cache().lock() {
+            if let Some(anterior) = cache.mapa.remove(&e.id) {
+                cache.bytes = cache.bytes.saturating_sub(tamanho_campos(&anterior));
+            }
         }
-        mapa.insert(e.id.clone(), novo.clone());
+        return novo;
+    }
+    if let Ok(mut mapa) = cache().lock() {
+        if let Some(c) = mapa.mapa.get(&e.id) {
+            if c.stamp == stamp {
+                return c.clone();
+            }
+        }
+        if let Some(anterior) = mapa.mapa.remove(&e.id) {
+            mapa.bytes = mapa.bytes.saturating_sub(tamanho_campos(&anterior));
+        }
+        // Não expulsar todo o cache quando o orçamento acabar: preservar os
+        // documentos já aquecidos evita thrashing a cada tecla.
+        if mapa.mapa.len() >= CACHE_MAX_ENTRIES
+            || mapa.bytes.saturating_add(bytes) > CACHE_MAX_BYTES
+        {
+            return novo;
+        }
+        mapa.bytes = mapa.bytes.saturating_add(bytes);
+        mapa.mapa.insert(e.id.clone(), novo.clone());
     }
     novo
 }
@@ -174,7 +207,16 @@ fn campos(e: &Entry) -> std::sync::Arc<Campos> {
 pub fn aquecer(entries: &[Entry]) {
     crate::win32::thread_below_normal();
     for e in entries {
-        let _ = campos(e);
+        let bytes = e.title.len()
+            + e.text.as_deref().map_or(0, str::len)
+            + e.paths.iter().map(String::len).sum::<usize>()
+            + e.source.as_deref().map_or(0, str::len)
+            + e.ocr_text.as_deref().map_or(0, str::len);
+        // Não fazer uma segunda leitura/dobra de documentos grandes na
+        // inicialização. Eles serão normalizados sob demanda quando pesquisados.
+        if bytes <= CACHE_WARM_MAX_ENTRY_BYTES {
+            let _ = campos(e);
+        }
     }
 }
 
@@ -238,25 +280,28 @@ fn score(e: &Entry, c: &Campos, q: &str) -> u32 {
 ///
 /// Devolve `(itens da página, total de casados)`. A ordem é **estável**, então
 /// empate mantém a recência que veio do banco.
-pub fn filtrar(
-    todos: Vec<Entry>,
+pub fn filtrar<'a>(
+    todos: &[&'a Entry],
     query: &str,
     filter: &str,
     offset: usize,
     limit: usize,
-) -> (Vec<Entry>, usize) {
+) -> (Vec<&'a Entry>, usize) {
     let q = fold(query.trim());
-    let mut casados: Vec<(u32, Entry)> = Vec::new();
-    for e in todos {
+    let mut casados: Vec<(u32, &'a Entry)> = Vec::new();
+    for &e in todos {
         if !matches_filter(&e, filter) {
             continue;
         }
-        let c = campos(&e);
-        if !q.is_empty() && !casa(&c, &q) {
+        if q.is_empty() {
+            casados.push((0, e));
             continue;
         }
-        // Sem busca a nota é 0 e a ordem vem do banco (fixados, recência).
-        let nota = if q.is_empty() { 0 } else { score(&e, &c, &q) };
+        let c = campos(e);
+        if !casa(&c, &q) {
+            continue;
+        }
+        let nota = score(e, &c, &q);
         casados.push((nota, e));
     }
     if !q.is_empty() {
@@ -342,7 +387,8 @@ mod testes {
         let mut ocr = e("ocr", "image", "", "", 50);
         ocr.ocr_text = Some("nota".to_string());
         let todos = vec![meio, palavra, ocr, prefixo, exato]; // ordem por recência
-        let (itens, total) = filtrar(todos, "nota", "all", 0, 50);
+        let refs: Vec<&Entry> = todos.iter().collect();
+        let (itens, total) = filtrar(&refs, "nota", "all", 0, 50);
         assert_eq!(total, 5);
         let ids: Vec<&str> = itens.iter().map(|x| x.id.as_str()).collect();
         assert_eq!(ids, vec!["exato", "prefixo", "palavra", "meio", "ocr"]);
@@ -353,7 +399,9 @@ mod testes {
         let mut a = e("a", "text", "nota a", "", 99);
         a.pinned = true;
         let b = e("b", "text", "nota b", "", 100);
-        let (itens, _) = filtrar(vec![b, a], "nota", "all", 0, 10);
+        let todos = vec![b, a];
+        let refs: Vec<&Entry> = todos.iter().collect();
+        let (itens, _) = filtrar(&refs, "nota", "all", 0, 10);
         assert_eq!(itens[0].id, "a");
     }
 
@@ -362,10 +410,37 @@ mod testes {
         let todos: Vec<Entry> = (0..10)
             .map(|i| e(&format!("e{i}"), "text", "abc", "", 100 - i as i64))
             .collect();
-        let (p0, total) = filtrar(todos.clone(), "abc", "all", 0, 4);
+        let refs: Vec<&Entry> = todos.iter().collect();
+        let (p0, total) = filtrar(&refs, "abc", "all", 0, 4);
         assert_eq!((p0.len(), total), (4, 10));
-        let (p2, _) = filtrar(todos, "abc", "all", 8, 4);
+        let (p2, _) = filtrar(&refs, "abc", "all", 8, 4);
         assert_eq!(p2.len(), 2);
+    }
+
+    #[test]
+    fn busca_encontra_texto_depois_de_quatro_kib() {
+        let mut item = e("texto-longo", "text", "documento", &"x".repeat(4096), 1);
+        item.text = Some(format!("{} AlvoFinal-Texto", "x".repeat(4096)));
+        assert!(matches_query(&item, "alvofinal-texto"));
+    }
+
+    #[test]
+    fn busca_encontra_ocr_depois_de_quatro_kib_com_unicode() {
+        let mut item = e("ocr-longo", "image", "captura", "", 1);
+        item.ocr_text = Some(format!("{} Palavra-chave", "🙂é".repeat(1400)));
+        assert!(matches_query(&item, "palavra-chave"));
+    }
+
+    #[test]
+    fn filtragem_retorna_a_entrada_completa_para_projecao_posterior() {
+        let texto = format!("{} termo-final", "x".repeat(4096));
+        let item = e("texto-completo", "text", "documento", &texto, 1);
+        let todos = vec![item];
+        let refs: Vec<&Entry> = todos.iter().collect();
+        let (itens, total) = filtrar(&refs, "termo-final", "all", 0, 10);
+
+        assert_eq!(total, 1);
+        assert_eq!(itens[0].text.as_deref(), Some(texto.as_str()));
     }
 
     #[test]

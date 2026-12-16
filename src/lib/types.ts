@@ -105,6 +105,8 @@ export interface Settings {
   retentionDays: number;
   replaceWinV: boolean;
   ignorePasswordManagers: boolean;
+  /** Executáveis excluídos da captura, normalizados como basename.exe. */
+  excludedApps: string[];
   captureSensitive: boolean;
   ocrEnabled: boolean;
   linkPreviews: boolean;
