@@ -107,6 +107,7 @@ const PT: Record<string, string> = {
   "Audio (MP3)": "Áudio (MP3)",
   "Maximum resolution": "Resolução máxima",
   "Best available": "Melhor disponível",
+  "Calculating sizes…": "Calculando tamanhos…",
   "Choose where to save": "Escolha onde salvar",
   "No folder selected": "Nenhuma pasta selecionada",
   "Browse…": "Procurar…",
@@ -346,6 +347,8 @@ Object.assign(PT, {
     "Fundo Mica: você vê o que está atrás da janela (Windows 11)",
   "Windows transparency effects are off, so the blur can’t be drawn.":
     "Os efeitos de transparência do Windows estão desligados, então o desfoque não aparece.",
+  "The graphics compositor did not confirm a backdrop. Rayclip is using a solid background for readability.":
+    "O compositor gráfico não confirmou o efeito de fundo. O Rayclip está usando um fundo sólido para manter a leitura.",
   "Enable it": "Ativar",
   "Windows transparency enabled": "Transparência do Windows ativada",
 

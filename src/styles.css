@@ -1391,9 +1391,12 @@ video.link-cover {
   cursor: default;
   transition: background-color 120ms ease;
 }
-.dropdown-btn:hover,
+.dropdown-btn:hover:not(:disabled),
 .dropdown-btn[data-open="true"] {
   background: var(--fg-10);
+}
+.dropdown-btn:disabled {
+  opacity: 0.55;
 }
 .dropdown-btn svg {
   color: var(--color-text-tertiary);
@@ -1608,7 +1611,9 @@ html[data-theme="rose"] {
 .custom-theme-editor { margin: 8px 0 14px; padding: 12px; border-radius: 10px; background: var(--fg-3); box-shadow: inset 0 0 0 1px var(--fg-8); }
 .custom-theme-layout { display: grid; grid-template-columns: minmax(150px, .8fr) minmax(220px, 1.2fr); gap: 14px; align-items: center; margin-top: 10px; }
 .custom-theme-controls { display: flex; flex-direction: column; gap: 8px; }
-.custom-theme-select { height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: var(--fg-8); color: var(--color-text-primary); font: inherit; font-size: 11.5px; }
+.custom-theme-controls .dropdown-btn { height: 30px; padding: 0 8px; border-radius: 6px; background: var(--fg-8); box-shadow: none; color: var(--color-text-primary); font-size: 11.5px; }
+.custom-theme-controls .dropdown-btn:hover:not(:disabled),
+.custom-theme-controls .dropdown-btn[data-open="true"] { background: var(--fg-12); }
 .custom-theme-color-row { display: flex; align-items: center; gap: 8px; }
 .custom-theme-color-row .accent-hex { width: 82px; }
 .custom-theme-preview { min-width: 0; padding: 8px; border-radius: 10px; background-color: var(--panel); background-image: linear-gradient(45deg, var(--fg-8) 25%, transparent 25%), linear-gradient(-45deg, var(--fg-8) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--fg-8) 75%), linear-gradient(-45deg, transparent 75%, var(--fg-8) 75%); background-size: 12px 12px; background-position: 0 0, 0 6px, 6px -6px, -6px 0; }
@@ -1762,10 +1767,16 @@ html[data-theme="rose"] {
 .yt-title { font-size: 15px; font-weight: 650; }
 .yt-sub { margin-top: 3px; color: var(--fg-60); font-size: 11px; }
 .yt-label { display: block; margin: 12px 0 6px; color: var(--fg-60); font-size: 11px; font-weight: 600; }
-.yt-input, .yt-select { box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--fg-12); border-radius: 7px; padding: 0 10px; outline: none; background: var(--fg-6); color: var(--fg); font: inherit; font-size: 12px; }
-.yt-input:focus, .yt-select:focus { border-color: var(--accent); }
+.yt-label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.yt-size-hint { color: var(--fg-40); font-size: 10px; font-weight: 500; white-space: nowrap; }
+.yt-input { box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--fg-12); border-radius: 7px; padding: 0 10px; outline: none; background: var(--fg-6); color: var(--fg); font: inherit; font-size: 12px; }
+.yt-input:focus { border-color: var(--accent); }
 .yt-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .yt-field { min-width: 0; }
+.yt-field .dropdown-btn { height: 36px; padding: 0 10px; border: 1px solid var(--fg-12); border-radius: 7px; box-shadow: none; background: var(--fg-6); color: var(--fg); font-size: 12px; }
+.yt-field .dropdown-btn:focus-visible, .yt-field .dropdown-btn[data-open="true"] { border-color: var(--accent); outline: none; }
+.yt-field .dropdown-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yt-field .dropdown-menu { left: 0; right: 0; box-sizing: border-box; z-index: 30; }
 .yt-folder-row { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
 .yt-folder { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border: 1px solid var(--fg-12); border-radius: 7px; padding: 9px 10px; color: var(--fg-60); font-size: 11px; }
 .yt-deps { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--fg-12); border-radius: 8px; background: var(--fg-6); font-size: 11px; line-height: 1.6; }
@@ -1777,11 +1788,11 @@ html[data-theme="rose"] {
 .yt-progress { margin-top: 15px; }
 .yt-progress-meta, .yt-progress-foot { display: flex; justify-content: space-between; gap: 8px; color: var(--fg-60); font-size: 10px; }
 .yt-progress-track { height: 5px; margin: 7px 0 5px; overflow: hidden; border-radius: 8px; background: var(--fg-10); }
-.yt-progress-track > div { height: 100%; border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+.yt-progress-track > div { height: 100%; border-radius: inherit; background: var(--accent); transition: width .28s ease-out; }
 .yt-progress-track > .yt-progress-indeterminate { position: relative; animation: yt-progress-sweep 1.35s ease-in-out infinite; }
 .yt-progress-connecting > .yt-progress-indeterminate { animation-duration: 1.8s; opacity: .72; }
 .yt-progress-downloading > .yt-progress-indeterminate { animation-duration: .85s; }
-.yt-progress-downloading > div:not(.yt-progress-indeterminate) { background-image: linear-gradient(90deg, var(--accent), var(--color-text-primary), var(--accent)); background-size: 200% 100%; animation: yt-progress-glow 1.4s linear infinite; }
+.yt-progress-downloading > div:not(.yt-progress-indeterminate) { background-image: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 78%, white), var(--accent)); }
 .yt-progress-writing_file > .yt-progress-indeterminate { animation: yt-progress-sweep 1.15s linear infinite; }
 .yt-progress-processing > .yt-progress-indeterminate { animation: yt-progress-process 1.15s linear infinite; }
 .yt-progress-foot { min-height: 14px; font-variant-numeric: tabular-nums; }
@@ -2123,9 +2134,9 @@ html[data-theme="rose"] {
   }
 }
 
-/* Minimizada: mantém o DOM/React montados, mas congela a linha do tempo das
-   animações CSS. Ao restaurar, `animation-play-state` volta a rodar do mesmo
-   quadro, sem remontar componentes nem perder seleções/rolagem/diálogos. */
+/* Minimizada: mantém o DOM/React montados, congela animações CSS e desmonta
+   somente as imagens GIF animadas do painel para interromper a decodificação.
+   Ao restaurar, os GIFs voltam a carregar; seleções/rolagem/diálogos persistem. */
 html.app-minimized,
 html.app-minimized *,
 html.app-minimized *::before,
@@ -2134,9 +2145,9 @@ html.app-minimized *::after {
   transition-property: none !important;
 }
 
-/* ---- fundo translúcido (acrílico do Windows 11) -----------------------
-   O alfa daqui é TUDO que separa o desfoque do fundo: o backend só liga o
-   acrílico atrás da janela (um mecanismo só, sem véu extra). Com 0,72 — o
+/* ---- fundo translúcido (backdrop Windows 11 / Acrylic ou blur legado) ---
+   O alfa daqui é TUDO que separa o desfoque do fundo: o backend aplica um
+   único efeito nativo por vez. Com 0,72 — o
    valor antigo, somado a um véu de 0,33 do accent policy legado — sobravam
    ~19% de desfoque: o efeito parecia não existir. O slider de transparência
    das Preferências reescreve estes dois valores inline. */

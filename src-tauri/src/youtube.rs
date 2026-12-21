@@ -2,11 +2,12 @@
 //! O executável e o runtime JS são ferramentas externas: o Rayclip não os
 //! redistribui nem tenta contornar autenticação, DRM ou restrições do site.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -15,8 +16,12 @@ static DOWNLOAD_PID: AtomicU32 = AtomicU32::new(0);
 static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
+static PROBE_PID: AtomicU32 = AtomicU32::new(0);
+static PROBE_GEN: AtomicU64 = AtomicU64::new(0);
 const MAX_PROCESS_LINE_BYTES: usize = 4096;
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const WINGET_INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Lê uma linha inteira drenando o restante mesmo quando excede o limite.
@@ -248,6 +253,332 @@ fn terminate_process_tree(pid: u32) -> Result<bool, String> {
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormatSizeInfo {
+    pub bytes: u64,
+    pub approximate: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSizes {
+    pub video: BTreeMap<String, FormatSizeInfo>,
+    pub audio: Option<FormatSizeInfo>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RawFormat {
+    height: Option<u64>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    ext: Option<String>,
+    filesize: Option<u64>,
+    filesize_approx: Option<u64>,
+    tbr: Option<f64>,
+    vbr: Option<f64>,
+    abr: Option<f64>,
+}
+
+fn is_ignored_format(f: &RawFormat) -> bool {
+    matches!(
+        f.ext.as_deref().map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("mhtml" | "jpg" | "jpeg" | "png" | "webp" | "svg")
+    )
+}
+
+fn format_has_video(f: &RawFormat) -> bool {
+    match f.vcodec.as_deref() {
+        Some("none") => false,
+        Some(c) if !c.is_empty() => true,
+        // Extractors como X/Twitter omitem `vcodec` em MP4 progressivos combinados.
+        _ => f.height.is_some() || positive_f64(f.vbr).is_some() || f.acodec.is_none(),
+    }
+}
+
+fn format_has_audio(f: &RawFormat) -> bool {
+    match f.acodec.as_deref() {
+        Some("none") => false,
+        Some(c) if !c.is_empty() => true,
+        // Extractors como X/Twitter omitem `acodec` ("unknown") em faixas
+        // audio-only (`vcodec == "none"`) e em MP4 progressivos combinados.
+        _ => {
+            f.vcodec.as_deref() == Some("none")
+                || positive_f64(f.abr).is_some()
+                || f.vcodec.is_none()
+        }
+    }
+}
+
+fn positive_f64(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn stream_size(f: &RawFormat, duration: Option<f64>) -> Option<FormatSizeInfo> {
+    if let Some(bytes) = f.filesize.filter(|&n| n > 0) {
+        return Some(FormatSizeInfo {
+            bytes,
+            approximate: false,
+        });
+    }
+    if let Some(bytes) = f.filesize_approx.filter(|&n| n > 0) {
+        return Some(FormatSizeInfo {
+            bytes,
+            approximate: true,
+        });
+    }
+    // Mesmo cálculo usado por extensões de vídeo (HLS/DASH): bitrate (kbps) * 1000 / 8 * duração (s).
+    let dur = positive_f64(duration)?;
+    let kbps = positive_f64(f.tbr).or_else(|| {
+        let sum = f.vbr.unwrap_or(0.0) + f.abr.unwrap_or(0.0);
+        positive_f64(Some(sum))
+    })?;
+    let bytes = (kbps * 1000.0 / 8.0 * dur).round() as u64;
+    (bytes > 0).then_some(FormatSizeInfo {
+        bytes,
+        approximate: true,
+    })
+}
+
+fn format_rank_video(f: &RawFormat, duration: Option<f64>) -> (u64, u64, u64) {
+    let height = f.height.unwrap_or(0);
+    let kbps = (positive_f64(f.vbr)
+        .or_else(|| positive_f64(f.tbr))
+        .unwrap_or(0.0)
+        * 100.0) as u64;
+    let bytes = stream_size(f, duration).map_or(0, |s| s.bytes);
+    (height, kbps, bytes)
+}
+
+fn format_rank_audio(f: &RawFormat, duration: Option<f64>) -> (u64, u64) {
+    let kbps = (positive_f64(f.abr)
+        .or_else(|| positive_f64(f.tbr))
+        .unwrap_or(0.0)
+        * 100.0) as u64;
+    let bytes = stream_size(f, duration).map_or(0, |s| s.bytes);
+    (kbps, bytes)
+}
+
+fn calculate_media_sizes(
+    duration: Option<f64>,
+    formats: &[RawFormat],
+    has_ffmpeg: bool,
+) -> MediaSizes {
+    let duration = positive_f64(duration);
+    let valid: Vec<&RawFormat> = formats.iter().filter(|f| !is_ignored_format(f)).collect();
+
+    let best_audio_only = valid
+        .iter()
+        .copied()
+        .filter(|f| !format_has_video(f) && format_has_audio(f))
+        .max_by_key(|f| format_rank_audio(f, duration));
+    let best_audio_size = best_audio_only.and_then(|f| stream_size(f, duration));
+
+    let mut video = BTreeMap::new();
+    for (key, cap) in [
+        ("best", None),
+        ("1080", Some(1080_u64)),
+        ("720", Some(720_u64)),
+        ("480", Some(480_u64)),
+        ("360", Some(360_u64)),
+    ] {
+        let matches_cap = |f: &&RawFormat| match cap {
+            None => true,
+            Some(max_h) => f.height.is_some_and(|h| h <= max_h),
+        };
+        let best_combined_any = valid
+            .iter()
+            .copied()
+            .filter(|f| format_has_video(f) && format_has_audio(f))
+            .filter(matches_cap)
+            .max_by_key(|f| format_rank_video(f, duration));
+        let best_combined_mp4 = valid
+            .iter()
+            .copied()
+            .filter(|f| format_has_video(f) && format_has_audio(f))
+            .filter(|f| {
+                f.ext
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            })
+            .filter(matches_cap)
+            .max_by_key(|f| format_rank_video(f, duration));
+
+        let size = if has_ffmpeg {
+            let best_video_only = valid
+                .iter()
+                .copied()
+                .filter(|f| format_has_video(f) && !format_has_audio(f))
+                .filter(matches_cap)
+                .max_by_key(|f| format_rank_video(f, duration));
+            let merged = best_video_only.and_then(|v| {
+                let vs = stream_size(v, duration)?;
+                let aus = best_audio_size.as_ref()?;
+                Some(FormatSizeInfo {
+                    bytes: vs.bytes.saturating_add(aus.bytes),
+                    approximate: vs.approximate || aus.approximate,
+                })
+            });
+            merged.or_else(|| best_combined_any.and_then(|f| stream_size(f, duration)))
+        } else {
+            best_combined_mp4
+                .or(best_combined_any)
+                .and_then(|f| stream_size(f, duration))
+        };
+        if let Some(info) = size {
+            video.insert(key.to_string(), info);
+        }
+    }
+
+    // Conversão para MP3 altera o tamanho final, então sempre marca como aproximado.
+    let audio = best_audio_size
+        .map(|s| FormatSizeInfo {
+            bytes: s.bytes,
+            approximate: true,
+        })
+        .or_else(|| {
+            let dur = duration?;
+            let combined = valid
+                .iter()
+                .copied()
+                .filter(|f| format_has_video(f) && format_has_audio(f))
+                .max_by_key(|f| format_rank_audio(f, duration))?;
+            let kbps = positive_f64(combined.abr)?;
+            let bytes = (kbps * 1000.0 / 8.0 * dur).round() as u64;
+            (bytes > 0).then_some(FormatSizeInfo {
+                bytes,
+                approximate: true,
+            })
+        });
+
+    MediaSizes {
+        video,
+        audio,
+        duration,
+    }
+}
+
+fn parse_probe_output(output: &str, has_ffmpeg: bool) -> Option<MediaSizes> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains('\t'))?;
+    let (duration_raw, json_raw) = line.split_once('\t')?;
+    let duration = duration_raw.trim().parse::<f64>().ok();
+    let formats: Vec<RawFormat> = serde_json::from_str(json_raw.trim()).ok()?;
+    Some(calculate_media_sizes(duration, &formats, has_ffmpeg))
+}
+
+/// Encerra uma consulta de tamanhos em andamento (se houver).
+pub fn cancel_probe() {
+    PROBE_GEN.fetch_add(1, Ordering::SeqCst);
+    let pid = PROBE_PID.swap(0, Ordering::SeqCst);
+    if pid != 0 {
+        let _ = terminate_process_tree(pid);
+    }
+}
+
+/// Consulta metadados dos formatos disponíveis em uma única chamada ao yt-dlp
+/// para exibir tamanhos reais ou estimados antes de iniciar o download.
+pub fn probe_sizes(app: AppHandle, raw_url: String) -> Result<Option<MediaSizes>, String> {
+    let gen = PROBE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let prev_pid = PROBE_PID.swap(0, Ordering::SeqCst);
+    if prev_pid != 0 {
+        let _ = terminate_process_tree(prev_pid);
+    }
+
+    let url = validate_youtube_url(&raw_url)?;
+    let Some(yt) = find_tool(&app, "yt-dlp.exe") else {
+        return Ok(None);
+    };
+    let Some(deno) = find_tool(&app, "deno.exe").or_else(|| {
+        yt.parent()
+            .map(|p| p.join("deno.exe"))
+            .filter(|p| p.is_file())
+    }) else {
+        return Ok(None);
+    };
+    if !deno_is_compatible(&deno) {
+        return Ok(None);
+    }
+    if PROBE_GEN.load(Ordering::SeqCst) != gen {
+        return Ok(None);
+    }
+    let has_ffmpeg = find_tool(&app, "ffmpeg.exe").is_some()
+        || yt
+            .parent()
+            .map(|p| p.join("ffmpeg.exe"))
+            .is_some_and(|p| p.is_file());
+
+    let mut command = Command::new(yt);
+    command
+        .arg("--no-playlist")
+        .arg("--no-warnings")
+        .arg("--no-colors")
+        .arg("--skip-download")
+        .arg("--compat-opt")
+        .arg("manifest-filesize-approx")
+        .arg("--remote-components")
+        .arg("ejs:github")
+        .arg("--js-runtimes")
+        .arg(format!("deno:{}", deno.display()))
+        .arg("--print")
+        .arg("%(duration)s\t%(formats.:.{height,vcodec,acodec,ext,filesize,filesize_approx,tbr,vbr,abr})j")
+        .arg("--")
+        .arg(&url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return Ok(None);
+    };
+    let pid = child.id();
+    PROBE_PID.store(pid, Ordering::SeqCst);
+    if PROBE_GEN.load(Ordering::SeqCst) != gen {
+        let _ = PROBE_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = terminate_process_tree(pid);
+        let _ = child.wait();
+        return Ok(None);
+    }
+    let Some(stdout) = child.stdout.take() else {
+        let _ = PROBE_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = terminate_process_tree(pid);
+        let _ = child.wait();
+        return Ok(None);
+    };
+    let reader = std::thread::spawn(move || read_capped_output(stdout, MAX_PROBE_OUTPUT_BYTES));
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        if PROBE_GEN.load(Ordering::SeqCst) != gen {
+            let _ = terminate_process_tree(pid);
+            let _ = child.wait();
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            _ => {
+                let _ = terminate_process_tree(pid);
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = PROBE_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
+    if PROBE_GEN.load(Ordering::SeqCst) != gen || !status.is_some_and(|s| s.success()) {
+        return Ok(None);
+    }
+    Ok(parse_probe_output(&output, has_ffmpeg))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -700,6 +1031,136 @@ fn progress_line(line: &str) -> Option<DownloadProgress> {
     })
 }
 
+fn is_media_output(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some(
+            "mp4"
+                | "m4v"
+                | "mkv"
+                | "webm"
+                | "mov"
+                | "avi"
+                | "mp3"
+                | "m4a"
+                | "aac"
+                | "opus"
+                | "ogg"
+                | "flac"
+                | "wav"
+                | "ts"
+        )
+    )
+}
+
+/// Replica a substituição de caracteres reservados feita por
+/// `yt-dlp --windows-filenames`. O `after_move:filepath` pode continuar a
+/// carregar o nome original; comparar o nome sanitizado evita escolher outro
+/// arquivo recém-criado na mesma pasta.
+fn windows_filename_key(name: &std::ffi::OsStr) -> Option<String> {
+    let value = name.to_str()?;
+    let mut output = String::with_capacity(value.len());
+    for ch in value.chars() {
+        // Alguns extratores imprimem o nome original; outros já imprimem
+        // certos caracteres reservados removidos. No nome em disco, yt-dlp
+        // substitui esses caracteres por equivalentes fullwidth. Removê-los
+        // dos dois lados gera uma chave comparável sem aceitar outro título.
+        if !matches!(
+            ch,
+            '<' | '>'
+                | ':'
+                | '"'
+                | '/'
+                | '\\'
+                | '|'
+                | '?'
+                | '*'
+                | '＜'
+                | '＞'
+                | '：'
+                | '＂'
+                | '／'
+                | '＼'
+                | '｜'
+                | '？'
+                | '＊'
+        ) && !ch.is_control()
+        {
+            output.push(ch);
+        }
+    }
+    Some(output.trim_end_matches([' ', '.']).to_lowercase())
+}
+
+fn stable_nonempty_file(path: &Path) -> Option<u64> {
+    let first = std::fs::symlink_metadata(path).ok()?;
+    if !first.file_type().is_file() || first.len() == 0 {
+        return None;
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let second = std::fs::symlink_metadata(path).ok()?;
+    if !second.file_type().is_file() || second.len() == 0 || first.len() != second.len() {
+        return None;
+    }
+    Some(second.len())
+}
+
+fn prepared_output(
+    stdout: &str,
+    dir: &Path,
+    files_before: &std::collections::HashSet<PathBuf>,
+) -> Result<(PathBuf, u64, bool), String> {
+    let reported = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .last()
+        .map(PathBuf::from)
+        .ok_or_else(|| "yt-dlp finished without reporting the prepared output file.".to_string())?;
+    if let Some(size) = stable_nonempty_file(&reported) {
+        return Ok((reported, size, false));
+    }
+
+    // Com `--windows-filenames`, yt-dlp pode imprimir em `after_move` o nome
+    // antes da sanitização (ex.: `|`) e gravar o arquivo com o caractere
+    // substituto do Windows (`｜`). O caminho impresso não é então idêntico ao
+    // arquivo real. Recupera apenas um arquivo de mídia novo nesta execução;
+    // nunca escolhe arquivos antigos nem temporários de outras transferências.
+    let expected_name = reported.file_name().and_then(windows_filename_key);
+    let mut candidates = std::fs::read_dir(dir)
+        .map_err(|error| format!("Could not inspect the download folder: {error}"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| !files_before.contains(path) && is_media_output(path))
+        .filter_map(|path| {
+            let actual_name = path.file_name()?;
+            let expected = expected_name.as_ref()?;
+            if windows_filename_key(actual_name).as_ref() != Some(expected) {
+                return None;
+            }
+            let size = stable_nonempty_file(&path)?;
+            Some((path, size))
+        })
+        .collect::<Vec<_>>();
+    if candidates.len() == 1 {
+        let (path, size) = candidates.remove(0);
+        return Ok((path, size, true));
+    }
+    if candidates.len() > 1 {
+        return Err(format!(
+            "yt-dlp prepared multiple new media files; refusing to guess the result (reported path: {}).",
+            reported.display()
+        ));
+    }
+    Err(format!(
+        "yt-dlp reported an output file, but no new stable media file matching its Windows-sanitized name was found: {}",
+        reported.display()
+    ))
+}
+
 pub fn download(
     app: AppHandle,
     raw_url: String,
@@ -710,6 +1171,7 @@ pub fn download(
     let _download_guard = DOWNLOAD_LOCK
         .try_lock()
         .map_err(|_| "A media download is already running.".to_string())?;
+    cancel_probe();
     DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
     DOWNLOAD_ACTIVE.store(true, Ordering::SeqCst);
     let _active_guard = DownloadGuard;
@@ -847,7 +1309,7 @@ pub fn download(
     let (file_watcher_stop, file_watcher) = start_file_progress_watcher(
         app.clone(),
         dir.to_path_buf(),
-        files_before_download,
+        files_before_download.clone(),
         estimated_total,
     );
     if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
@@ -940,15 +1402,34 @@ pub fn download(
         );
         return Err(detail);
     }
-    let result = stdout
-        .lines()
-        .last()
-        .unwrap_or(folder.as_str())
-        .trim()
-        .to_string();
-    let final_size = std::fs::metadata(&result)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    // `after_move:filepath` é a confirmação do yt-dlp após merge/conversão.
+    // Não trate a pasta escolhida como arquivo nem emita 100% se o processo
+    // terminou sem informar um destino real (antes isso podia anunciar sucesso
+    // com `metadata()` retornando 0 para um caminho inexistente/diretório).
+    let (result, final_size, recovered_path) =
+        match prepared_output(&stdout, dir, &files_before_download) {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = app.emit(
+                    "youtube:progress",
+                    DownloadProgress {
+                        percent: None,
+                        downloaded: 0,
+                        total: 0,
+                        speed: String::new(),
+                        eta: String::new(),
+                        state: "error".into(),
+                    },
+                );
+                return Err(error);
+            }
+        };
+    crate::log(&format!(
+        "youtube: download concluido arquivo={} bytes={} estado=preparado caminho_recuperado={}",
+        result.display(),
+        final_size,
+        recovered_path
+    ));
     let _ = app.emit(
         "youtube:progress",
         DownloadProgress {
@@ -960,7 +1441,7 @@ pub fn download(
             state: "finished".into(),
         },
     );
-    Ok(result)
+    Ok(result.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -998,6 +1479,7 @@ mod tests {
         assert!(validate_youtube_url("https://www.reddit.com/r/videos/comments/abc").is_ok());
         assert!(validate_youtube_url("https://clips.twitch.tv/example").is_ok());
         assert!(validate_youtube_url("https://vimeo.com/123").is_ok());
+        assert!(validate_youtube_url("https://www.dailymotion.com/video/x9yfz8u").is_ok());
         assert!(validate_youtube_url("https://example.com/video").is_err());
         assert!(validate_youtube_url("https://instagram.com.example.org/reel/abc").is_err());
         assert!(validate_youtube_url("javascript:alert(1)").is_err());
@@ -1035,6 +1517,60 @@ mod tests {
     }
 
     #[test]
+    fn sucesso_exige_arquivo_final_existente_e_nao_vazio() {
+        let dir = std::env::temp_dir().join(format!("rayclip-ytdlp-final-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("video pronto.mp4");
+        let before = std::collections::HashSet::new();
+        assert!(prepared_output(&format!("{}\n", path.display()), &dir, &before).is_err());
+        std::fs::write(&path, b"video pronto").unwrap();
+        let (reported, size, recovered) =
+            prepared_output(&format!("{}\n", path.display()), &dir, &before).unwrap();
+        assert_eq!(reported, path);
+        assert_eq!(size, 12);
+        assert!(!recovered);
+        std::fs::write(&path, []).unwrap();
+        assert!(prepared_output(&path.display().to_string(), &dir, &before).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recupera_caminho_sanitizado_pelo_windows_sem_confundir_arquivos_antigos() {
+        let dir =
+            std::env::temp_dir().join(format!("rayclip-ytdlp-sanitize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("arquivo antigo.mp4");
+        let actual = dir.join("Video ｜ Official [id].mp4");
+        let unrelated = dir.join("another-new-file.mp4");
+        let _ = std::fs::write(&existing, b"old");
+        std::fs::write(&actual, b"new video file").unwrap();
+        std::fs::write(&unrelated, b"unrelated").unwrap();
+        let before = std::collections::HashSet::from([existing.clone()]);
+        let reported = dir.join("Video  Official [id].mp4");
+        let (path, size, recovered) =
+            prepared_output(&format!("{}\n", reported.display()), &dir, &before).unwrap();
+        assert_eq!(path, actual);
+        assert_eq!(size, 14);
+        assert!(recovered);
+        let no_match_before = std::collections::HashSet::from([existing.clone(), actual.clone()]);
+        assert!(prepared_output(
+            &dir.join("not-the-downloaded-file.mp4")
+                .display()
+                .to_string(),
+            &dir,
+            &no_match_before,
+        )
+        .is_err());
+        assert_eq!(
+            windows_filename_key(std::ffi::OsStr::new("a|b:?.mp4")).as_deref(),
+            Some("ab.mp4")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn interpreta_progresso_com_prefixo_do_logger() {
         let p = progress_line("[download] PROGRESS| 37.0%|38797312|NA|104857600|2.4MiB/s|00:28")
             .unwrap();
@@ -1051,6 +1587,152 @@ mod tests {
         assert_eq!(parse_size_line("SIZE|123456|786878705"), Some(123_456));
         assert_eq!(parse_size_line("SIZE|NA|NA"), None);
         assert_eq!(parse_size_line("outra linha"), None);
+    }
+
+    #[test]
+    fn calcula_tamanhos_exatos_e_estimados_por_resolucao() {
+        let json = concat!(
+            "[",
+            r#"{"height": null, "vcodec": "none", "acodec": "opus", "ext": "webm", "filesize": 1000000, "abr": 128.0},"#,
+            r#"{"height": 1080, "vcodec": "avc1", "acodec": "none", "ext": "mp4", "filesize": 50000000, "vbr": 4000.0},"#,
+            r#"{"height": 720, "vcodec": "avc1", "acodec": "none", "ext": "mp4", "filesize_approx": 25000000, "vbr": 2000.0},"#,
+            r#"{"height": 480, "vcodec": "avc1", "acodec": "none", "ext": "mp4", "tbr": 800.0},"#,
+            r#"{"height": 360, "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "filesize": 12000000, "vbr": 500.0, "abr": 96.0},"#,
+            r#"{"height": 45, "vcodec": "none", "acodec": "none", "ext": "mhtml", "filesize": 999999}"#,
+            "]"
+        );
+        let sizes = parse_probe_output(&format!("100.0\t{json}"), true).unwrap();
+        assert_eq!(
+            sizes.video.get("best"),
+            Some(&FormatSizeInfo {
+                bytes: 51_000_000,
+                approximate: false
+            })
+        );
+        assert_eq!(
+            sizes.video.get("1080"),
+            Some(&FormatSizeInfo {
+                bytes: 51_000_000,
+                approximate: false
+            })
+        );
+        assert_eq!(
+            sizes.video.get("720"),
+            Some(&FormatSizeInfo {
+                bytes: 26_000_000,
+                approximate: true
+            })
+        );
+        // 480p: bitrate fallback (800 kbps * 1000 / 8 * 100s = 10_000_000) + audio (1_000_000)
+        assert_eq!(
+            sizes.video.get("480"),
+            Some(&FormatSizeInfo {
+                bytes: 11_000_000,
+                approximate: true
+            })
+        );
+        assert_eq!(
+            sizes.video.get("360"),
+            Some(&FormatSizeInfo {
+                bytes: 12_000_000,
+                approximate: false
+            })
+        );
+        assert_eq!(
+            sizes.audio,
+            Some(FormatSizeInfo {
+                bytes: 1_000_000,
+                approximate: true
+            })
+        );
+    }
+
+    #[test]
+    fn calcula_tamanhos_sem_ffmpeg_prefere_mp4_combinado() {
+        let json = concat!(
+            "[",
+            r#"{"height": 1080, "vcodec": "avc1", "acodec": "none", "ext": "mp4", "filesize": 50000000},"#,
+            r#"{"height": 720, "vcodec": "vp9", "acodec": "opus", "ext": "webm", "filesize": 30000000},"#,
+            r#"{"height": 720, "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "filesize": 28000000}"#,
+            "]"
+        );
+        let sizes = parse_probe_output(&format!("60\t{json}"), false).unwrap();
+        assert_eq!(
+            sizes.video.get("best"),
+            Some(&FormatSizeInfo {
+                bytes: 28_000_000,
+                approximate: false
+            })
+        );
+        assert_eq!(
+            sizes.video.get("1080"),
+            Some(&FormatSizeInfo {
+                bytes: 28_000_000,
+                approximate: false
+            })
+        );
+        assert_eq!(sizes.video.get("480"), None);
+    }
+
+    #[test]
+    fn fallback_limpo_quando_live_nao_tem_tamanho_nem_duracao() {
+        let json = r#"[{"height": 1080, "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "tbr": 4500.0}]"#;
+        let sizes = parse_probe_output(&format!("NA\t{json}"), true).unwrap();
+        assert!(sizes.video.is_empty());
+        assert!(sizes.audio.is_none());
+        assert!(sizes.duration.is_none());
+    }
+
+    #[test]
+    fn calcula_tamanhos_quando_extrator_omite_acodec_e_vcodec_como_no_x() {
+        let json = concat!(
+            "[",
+            r#"{"vcodec": "none", "ext": "mp4", "filesize_approx": 184264, "tbr": 32, "vbr": 0, "abr": 32},"#,
+            r#"{"vcodec": "none", "ext": "mp4", "filesize_approx": 737056, "tbr": 128, "vbr": 0, "abr": 128},"#,
+            r#"{"height": 360, "ext": "mp4", "filesize_approx": 4790864, "tbr": 832},"#,
+            r#"{"height": 360, "vcodec": "avc1.4d401e", "acodec": "none", "ext": "mp4", "filesize_approx": 4387199, "tbr": 761.898, "vbr": 761.898, "abr": 0},"#,
+            r#"{"height": 720, "ext": "mp4", "filesize_approx": 12529952, "tbr": 2176},"#,
+            r#"{"height": 720, "vcodec": "avc1.64001f", "acodec": "none", "ext": "mp4", "filesize_approx": 12647270, "tbr": 2196.374, "vbr": 2196.374, "abr": 0}"#,
+            "]"
+        );
+        let sizes = parse_probe_output(&format!("46.066\t{json}"), true).unwrap();
+        assert_eq!(
+            sizes.video.get("best"),
+            Some(&FormatSizeInfo {
+                bytes: 12_647_270 + 737_056,
+                approximate: true
+            })
+        );
+        assert_eq!(
+            sizes.video.get("720"),
+            Some(&FormatSizeInfo {
+                bytes: 12_647_270 + 737_056,
+                approximate: true
+            })
+        );
+        assert_eq!(
+            sizes.video.get("360"),
+            Some(&FormatSizeInfo {
+                bytes: 4_387_199 + 737_056,
+                approximate: true
+            })
+        );
+        assert_eq!(
+            sizes.audio,
+            Some(FormatSizeInfo {
+                bytes: 737_056,
+                approximate: true
+            })
+        );
+
+        let no_ffmpeg = parse_probe_output(&format!("46.066\t{json}"), false).unwrap();
+        assert_eq!(
+            no_ffmpeg.video.get("720"),
+            Some(&FormatSizeInfo {
+                bytes: 12_529_952,
+                approximate: true
+            })
+        );
     }
 
     #[test]

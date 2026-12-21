@@ -201,6 +201,7 @@ struct WinCompAttrData {
 
 const WCA_ACCENT_POLICY: usize = 19;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -241,11 +242,15 @@ fn set_wca_proc() -> Option<SetWcaFn> {
 }
 
 /// Blur acrílico legado, com o véu `tint` (0xAABBGGRR).
-fn set_acrylic(hwnd: isize, tint: u32) {
+fn set_accent(hwnd: isize, state: u32, tint: u32) -> bool {
     unsafe {
         let mut policy = AccentPolicy {
-            state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            flags: 2, // ACCENT_FLAG_DRAW_ALL_BORDERS
+            state,
+            flags: if state == ACCENT_ENABLE_ACRYLICBLURBEHIND {
+                2
+            } else {
+                0
+            },
             gradient_color: tint,
             animation_id: 0,
         };
@@ -254,14 +259,24 @@ fn set_acrylic(hwnd: isize, tint: u32) {
             data: &mut policy as *mut _ as *mut core::ffi::c_void,
             size: std::mem::size_of::<AccentPolicy>(),
         };
-        if let Some(f) = set_wca_proc() {
-            let _ = f(hwnd as *mut core::ffi::c_void, &mut data);
-        }
+        set_wca_proc().is_some_and(|f| f(hwnd as *mut core::ffi::c_void, &mut data) != 0)
     }
 }
 
+/// Aplica o melhor efeito legado disponível. O Acrylic chegou depois do blur
+/// básico; alguns builds/GPUs aceitam a API, mas recusam o estado Acrylic.
+fn set_legacy_backdrop(hwnd: isize, escuro: bool) -> bool {
+    let tint = if escuro {
+        0x55_0C_0A_0A_u32
+    } else {
+        0x55_FB_F9_F8_u32
+    };
+    set_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint)
+        || set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, 0)
+}
+
 /// Remove o blur acrílico (volta ao fundo sólido).
-fn set_acrylic_none(hwnd: isize) {
+fn set_acrylic_none(hwnd: isize) -> bool {
     unsafe {
         let mut policy = AccentPolicy {
             state: 0, // ACCENT_DISABLED
@@ -274,9 +289,7 @@ fn set_acrylic_none(hwnd: isize) {
             data: &mut policy as *mut _ as *mut core::ffi::c_void,
             size: std::mem::size_of::<AccentPolicy>(),
         };
-        if let Some(f) = set_wca_proc() {
-            let _ = f(hwnd as *mut core::ffi::c_void, &mut data);
-        }
+        set_wca_proc().is_some_and(|f| f(hwnd as *mut core::ffi::c_void, &mut data) != 0)
     }
 }
 
@@ -286,7 +299,7 @@ fn set_acrylic_none(hwnd: isize) {
 /// atrás).
 ///
 /// **Um mecanismo só.** Antes daqui saíam dois pedidos para o mesmo efeito — o
-/// tipo de backdrop do DWM (`DWMWA_SYSTEMBACKDROP_TYPE = Mica`) **e** o
+/// tipo de backdrop do DWM (`DWMWA_SYSTEMBACKDROP_TYPE`) **e** o
 /// `SetWindowCompositionAttribute` legado com um véu de 33% — e os dois se
 /// somam: a película do accent policy é pintada por cima do Mica. Conta medida:
 /// CSS 0,72 + véu 0,33 ⇒ `1 - (1-0,72)·(1-0,33) = 0,81` de opacidade, ou seja,
@@ -299,8 +312,14 @@ fn set_acrylic_none(hwnd: isize) {
 /// Tipo de fundo (backdrop) que o DWM está usando agora: `3` = acrílico,
 /// `1` = nenhum. `-1` quando a consulta falha.
 pub fn backdrop_tipo(hwnd: isize) -> i32 {
+    backdrop_tipo_detalhado(hwnd).1
+}
+
+/// HRESULT e valor devolvido pelo DWM. O HRESULT separado evita confundir
+/// atributo não suportado (comum no Windows 10) com backdrop realmente perdido.
+pub fn backdrop_tipo_detalhado(hwnd: isize) -> (i32, i32) {
     if hwnd == 0 {
-        return -1;
+        return (-1, -1);
     }
     use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE};
     let mut tipo: i32 = 0;
@@ -312,11 +331,66 @@ pub fn backdrop_tipo(hwnd: isize) -> i32 {
             std::mem::size_of::<i32>() as u32,
         )
     };
-    if hr == 0 {
-        tipo
-    } else {
-        -1
+    (hr, if hr == 0 { tipo } else { -1 })
+}
+
+static BACKDROP_LEGACY_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+static BACKDROP_LEGACY_OK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BACKDROP_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BACKDROP_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// DWM confirma o Acrylic pelo atributo 38; no caminho legado, confirma-se
+/// apenas que user32 aceitou o pedido (Windows 10 não expõe o valor via DWM).
+pub fn backdrop_aplicado(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
     }
+    if backdrop_tipo(hwnd) == 3 {
+        return true;
+    }
+    BACKDROP_LEGACY_HWND.load(std::sync::atomic::Ordering::Relaxed) == hwnd
+        && BACKDROP_LEGACY_OK.load(std::sync::atomic::Ordering::Relaxed)
+        && dwm_composition_enabled() != Some(false)
+}
+
+pub fn backdrop_translucido_aplicado(hwnd: isize) -> bool {
+    backdrop_aplicado(hwnd)
+}
+
+fn os_build() -> Option<(u32, u32, u32)> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    let mut info = OsVersionInfoW {
+        size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        service_pack: [0; 128],
+    };
+    let hr = unsafe { RtlGetVersion(&mut info) };
+    (hr == 0).then_some((info.major, info.minor, info.build))
+}
+
+fn dwm_composition_enabled() -> Option<bool> {
+    use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
+    let mut enabled = 0;
+    let hr = unsafe { DwmIsCompositionEnabled(&mut enabled) };
+    (hr == 0).then_some(enabled != 0)
 }
 
 /// Reaplica o acrílico **sem** passar pelo caminho de abertura.
@@ -335,19 +409,55 @@ pub fn reaplica_vidro(hwnd: isize, escuro: bool) {
     let mut tipo = DWMSBT_TRANSIENTWINDOW;
     // O modo do vidro acompanha o tema (ver `apply_backdrop`).
     let mut dark = if escuro { 1i32 } else { 0i32 };
+    BACKDROP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    BACKDROP_DARK.store(escuro, std::sync::atomic::Ordering::Relaxed);
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        let hr = DwmSetWindowAttribute(
             hwnd as *mut core::ffi::c_void,
             DWMWA_SYSTEMBACKDROP_TYPE,
             &mut tipo as *mut _ as *mut core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        let _ = DwmSetWindowAttribute(
-            hwnd as *mut core::ffi::c_void,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &mut dark as *mut _ as *mut core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
+        let dark_hr = if hr == 0 {
+            let _ = set_acrylic_none(hwnd);
+            DwmSetWindowAttribute(
+                hwnd as *mut core::ffi::c_void,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &mut dark as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        } else {
+            0
+        };
+        let (_, actual) = backdrop_tipo_detalhado(hwnd);
+        let legacy = if hr != 0 || actual != DWMSBT_TRANSIENTWINDOW {
+            // Se a API aceitou o pedido mas a leitura imediata não confirma o
+            // estado, não deixa um sucesso nominal esconder o defeito: limpa o
+            // pedido DWM antes de tentar o mecanismo legado.
+            if hr == 0 {
+                let mut none = 1i32;
+                let _ = DwmSetWindowAttribute(
+                    hwnd as *mut core::ffi::c_void,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &mut none as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+            set_legacy_backdrop(hwnd, escuro)
+        } else {
+            false
+        };
+        BACKDROP_LEGACY_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+        BACKDROP_LEGACY_OK.store(legacy, std::sync::atomic::Ordering::Relaxed);
+        let (query_hr, actual) = backdrop_tipo_detalhado(hwnd);
+        crate::log(&format!(
+            "vidro: recovery build={:?} DWM={:?} solicitado=3 set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} aplicado={} legacy_aceito={}",
+            os_build(), dwm_composition_enabled(), hr as u32, dark_hr as u32,
+            query_hr as u32, actual, legacy
+        ));
+        if !legacy && actual != DWMSBT_TRANSIENTWINDOW {
+            crate::log("vidro: recovery falhou; DWM recusou e fallback legado também foi recusado");
+        }
     }
 }
 
@@ -361,6 +471,8 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMSBT_NONE: i32 = 1;
     const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+    BACKDROP_REQUESTED.store(kind > 1, std::sync::atomic::Ordering::Relaxed);
+    BACKDROP_DARK.store(escuro, std::sync::atomic::Ordering::Relaxed);
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmExtendFrameIntoClientArea(
@@ -406,34 +518,60 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
             &mut tipo as *mut _ as *mut core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        // Fallback **medido**: em build do Windows 11 que não aceita o atributo,
-        // o acrílico legado com véu translúcido (`0x55`) ao menos escurece — mas
-        // ele **não desfoca**: com um fundo de listras atrás, as listras
-        // apareciam dentro da janela (desvio 30, contra 3,4 do DWM). Por isso
-        // ele é só o plano B de máquina antiga, nunca o caminho normal.
+        // Windows 10 e Windows 11 anteriores ao 22H2 não implementam o atributo
+        // 38. Neles tentamos Acrylic legado e, se recusado, blur clássico.
+        let mut legacy = false;
         if hr != 0 {
             if kind > 1 {
-                // O véu acompanha o tema (ABGR): escuro `0C 0A 0A` no tema
-                // escuro, claro `FB F9 F8` no claro — senão o plano B repete o
-                // defeito do §8.79 (página clara embaixo de véu escuro).
-                let tint = if escuro {
-                    0x55_0C_0A_0A_u32
-                } else {
-                    0x55_FB_F9_F8_u32
-                };
-                set_acrylic(hwnd, tint);
+                legacy = set_legacy_backdrop(hwnd, escuro);
             } else {
-                set_acrylic_none(hwnd);
+                let _ = set_acrylic_none(hwnd);
             }
+        } else {
+            // Evita somar o efeito legado a um backdrop DWM que voltou a
+            // funcionar depois de suspensão, troca de monitor ou mudança de SO.
+            let _ = set_acrylic_none(hwnd);
         }
-        if kind > 1 {
+        let dark_hr = if kind > 1 {
             let mut dark = if escuro { 1i32 } else { 0i32 };
-            let _ = DwmSetWindowAttribute(
+            DwmSetWindowAttribute(
                 hwnd as *mut core::ffi::c_void,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 &mut dark as *mut _ as *mut core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
+            )
+        } else {
+            0
+        };
+        let (mut query_hr, mut actual) = backdrop_tipo_detalhado(hwnd);
+        let expected = if kind > 1 {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        if kind > 1 && hr == 0 && actual != expected {
+            // HRESULT=S_OK não basta: confirma o estado efetivo. Se o DWM
+            // ignorou/normalizou o pedido, remove-o antes de usar o fallback.
+            let mut none = DWMSBT_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd as *mut core::ffi::c_void,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &mut none as *mut _ as *mut core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
             );
+            legacy = set_legacy_backdrop(hwnd, escuro);
+            (query_hr, actual) = backdrop_tipo_detalhado(hwnd);
+        }
+        BACKDROP_LEGACY_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+        BACKDROP_LEGACY_OK.store(legacy, std::sync::atomic::Ordering::Relaxed);
+        let applied = actual == expected || legacy || kind <= 1;
+        crate::log(&format!(
+            "vidro: apply build={:?} DWM={:?} solicitado={} escuro={} set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} efetivo={} legacy_aceito={} aplicado={}",
+            os_build(), dwm_composition_enabled(), expected, escuro, hr as u32,
+            dark_hr as u32, query_hr as u32, actual, legacy, applied
+        ));
+        if !applied {
+            crate::log("vidro: efeito não confirmado; mantendo fallback visual CSS opaco");
         }
     }
     // Relatado no PC do usuário: a barra clássica **só** aparece no modo
@@ -838,7 +976,16 @@ unsafe extern "system" fn moldura_proc(
         // recursão.
         WM_STYLECHANGED | WM_DWMCOMPOSITIONCHANGED | WM_THEMECHANGED => {
             pede_reafirmar(hwnd);
-            DefSubclassProc(hwnd, msg, wp, lp)
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            if msg == WM_DWMCOMPOSITIONCHANGED || msg == WM_THEMECHANGED {
+                if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    reaplica_vidro(
+                        hwnd as isize,
+                        BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+            }
+            result
         }
         REAFIRMA_WM => {
             crate::log("moldura: REAFIRMA");
@@ -856,6 +1003,12 @@ unsafe extern "system" fn moldura_proc(
                 crate::log(&format!("moldura: faixa {faixa:?} -> {depois:?}"));
             }
             if !nc_desenhado(hwnd as isize) {
+                if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                    reaplica_vidro(
+                        hwnd as isize,
+                        BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
                 return 0;
             }
             // Restaurar a política **não apaga** o que já foi pintado: quem
@@ -866,6 +1019,12 @@ unsafe extern "system" fn moldura_proc(
             // compõe no seu próprio ritmo), então apagar só "quando havia NC"
             // deixava passar o caso em que ele compõe logo em seguida.
             redesenhar_moldura(hwnd as isize);
+            if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                reaplica_vidro(
+                    hwnd as isize,
+                    BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
+                );
+            }
             1
         }
         _ => DefSubclassProc(hwnd, msg, wp, lp),

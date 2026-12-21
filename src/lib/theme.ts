@@ -47,9 +47,15 @@ export const BACKGROUNDS = [
 // Os "efeitos de transparência" do Windows precisam estar ligados; senão o
 // blur (Mica/acrílico) não desenha nada e a janela ficaria só esmaecida.
 let osTransparency = true;
+let osBackdropAvailable = true;
 
 export function setOsTransparency(on: boolean) {
   osTransparency = on;
+}
+
+/** O registro pode permitir transparência enquanto DWM/user32 recusam o efeito. */
+export function setOsBackdropAvailable(on: boolean) {
+  osBackdropAvailable = on;
 }
 
 export function applyTheme(
@@ -62,12 +68,12 @@ export function applyTheme(
   const theme = cfg?.theme === "custom" || THEMES.some((t) => t.id === cfg?.theme) ? cfg!.theme : "dark";
   root.dataset.theme = theme;
   // Translúcido (Mica) é o padrão; "off" pinta um fundo sólido.
-  root.dataset.translucency = cfg?.translucent !== false && osTransparency ? "on" : "off";
+  root.dataset.translucency = cfg?.translucent !== false && osTransparency && osBackdropAvailable ? "on" : "off";
   aplicarFundo(
     root,
     cfg?.bgColor,
     cfg?.bgOpacity,
-    cfg?.translucent !== false && osTransparency
+    cfg?.translucent !== false && osTransparency && osBackdropAvailable
   );
   const accent = (cfg?.accent || "#4fa3f8").trim();
   root.style.setProperty("--accent", cssAccent(accent));

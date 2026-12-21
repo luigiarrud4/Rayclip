@@ -220,8 +220,33 @@ pub fn aquecer(entries: &[Entry]) {
     }
 }
 
+/// Divide a consulta em termos independentes. Como no Everything, a ordem dos
+/// termos não importa e todos precisam aparecer em algum campo pesquisável.
+fn termos_busca(q: &str) -> Vec<&str> {
+    q.split_whitespace()
+        .filter(|termo| !termo.is_empty())
+        .collect()
+}
+
+/// Melhor posição de um termo nos campos visíveis ou no OCR. O booleano indica
+/// que o termo só foi encontrado no OCR (e, portanto, deve ficar atrás).
+fn rank_termo(c: &Campos, termo: &str) -> Option<(u8, bool)> {
+    let visivel = c
+        .visiveis
+        .iter()
+        .map(|f| hit_rank(f, termo))
+        .min()
+        .unwrap_or(9);
+    if visivel != 9 {
+        return Some((visivel, false));
+    }
+    let ocr = hit_rank(c.ocr.as_deref().unwrap_or(""), termo);
+    (ocr != 9).then_some((ocr, true))
+}
+
 fn casa(c: &Campos, q: &str) -> bool {
-    c.visiveis.iter().any(|f| f.contains(q)) || c.ocr.as_deref().is_some_and(|o| o.contains(q))
+    let termos = termos_busca(q);
+    !termos.is_empty() && termos.iter().all(|termo| rank_termo(c, termo).is_some())
 }
 
 #[cfg(test)]
@@ -242,7 +267,11 @@ pub fn matched_only_in_ocr(e: &Entry, q: &str) -> bool {
     let Some(ocr) = c.ocr.as_deref() else {
         return false;
     };
-    !c.visiveis.iter().any(|f| f.contains(q)) && ocr.contains(q)
+    let termos = termos_busca(q);
+    !termos.is_empty()
+        && termos
+            .iter()
+            .all(|termo| c.visiveis.iter().all(|f| hit_rank(f, termo) == 9) && ocr.contains(termo))
 }
 
 /// Posição do casamento dentro de um campo:
@@ -265,15 +294,28 @@ fn hit_rank(hay: &str, q: &str) -> u8 {
 }
 
 fn score(e: &Entry, c: &Campos, q: &str) -> u32 {
-    let visivel = c.visiveis.iter().map(|f| hit_rank(f, q)).min().unwrap_or(9);
-    // Só casou no texto lido de dentro da imagem → fila de trás.
-    let tier = if visivel == 9 { 1 } else { 0 };
-    let rank = if tier == 0 {
-        visivel
-    } else {
-        hit_rank(c.ocr.as_deref().unwrap_or(""), q)
-    };
-    tier * 1000 + if e.pinned { 0 } else { 100 } + rank as u32 * 10
+    let termos = termos_busca(q);
+    let mut soma_rank = 0u32;
+    let mut maior_rank = 0u32;
+    let mut termos_ocr = 0u32;
+    for termo in termos {
+        let Some((rank, so_ocr)) = rank_termo(c, termo) else {
+            return u32::MAX;
+        };
+        soma_rank += rank as u32;
+        maior_rank = maior_rank.max(rank as u32);
+        termos_ocr += u32::from(so_ocr);
+    }
+
+    // A frase na ordem digitada é a correspondência mais forte; em seguida vêm
+    // os mesmos termos encontrados em qualquer ordem. Termos via OCR ficam por
+    // último, preservando a preferência por texto/título/URL visíveis.
+    let frase = c.visiveis.iter().any(|f| f.contains(q));
+    termos_ocr * 10_000
+        + if e.pinned { 0 } else { 1_000 }
+        + if frase { 0 } else { 100 }
+        + soma_rank * 10
+        + maior_rank
 }
 
 /// Aplica filtro + busca + ordem e recorta a página pedida.
@@ -288,12 +330,13 @@ pub fn filtrar<'a>(
     limit: usize,
 ) -> (Vec<&'a Entry>, usize) {
     let q = fold(query.trim());
+    let tem_busca = !termos_busca(&q).is_empty();
     let mut casados: Vec<(u32, &'a Entry)> = Vec::new();
     for &e in todos {
         if !matches_filter(&e, filter) {
             continue;
         }
-        if q.is_empty() {
+        if !tem_busca {
             casados.push((0, e));
             continue;
         }
@@ -304,7 +347,7 @@ pub fn filtrar<'a>(
         let nota = score(e, &c, &q);
         casados.push((nota, e));
     }
-    if !q.is_empty() {
+    if tem_busca {
         // `sort_by_key` é estável: empate mantém a recência que veio do banco.
         casados.sort_by_key(|(nota, _)| *nota);
     }
@@ -359,6 +402,61 @@ mod testes {
         assert!(matches_query(&x, &fold("coracao")));
         let y = e("2", "text", "", "coracao de mae", 1);
         assert!(matches_query(&y, &fold("coração")));
+    }
+
+    #[test]
+    fn busca_termos_em_qualquer_ordem_e_com_prefixos_parciais() {
+        let item = e(
+            "github-kitlugia",
+            "link",
+            "https://github.com/lugiarrud4/KitLugia",
+            "Repositório do projeto",
+            1,
+        );
+        assert!(matches_query(&item, "kitlu github"));
+        assert!(matches_query(&item, &fold("GITHUB kitlugia")));
+        assert!(!matches_query(&item, "github projeto inexistente"));
+        let refs = vec![&item];
+        let (itens, total) = filtrar(&refs, "GITHUB kitlugia", "all", 0, 10);
+        assert_eq!(total, 1);
+        assert_eq!(itens[0].id, "github-kitlugia");
+    }
+
+    #[test]
+    fn termos_da_busca_podem_aparecer_em_campos_diferentes() {
+        let item = e(
+            "campos-separados",
+            "link",
+            "https://github.com/exemplo",
+            "Projeto KitLugia",
+            1,
+        );
+        assert!(matches_query(&item, "kitlugia github"));
+    }
+
+    #[test]
+    fn frase_na_ordem_digitada_tem_preferencia_sobre_termos_soltos() {
+        let frase = e("frase", "link", "github kitlugia projeto", "", 1);
+        let soltos = e("soltos", "link", "kitlugia projeto", "github.com", 2);
+        let todos = vec![soltos, frase];
+        let refs: Vec<&Entry> = todos.iter().collect();
+        let (itens, total) = filtrar(&refs, "github kitlugia", "all", 0, 10);
+        assert_eq!(total, 2);
+        assert_eq!(itens[0].id, "frase");
+    }
+
+    #[test]
+    fn resultados_visiveis_ficam_antes_dos_que_dependem_de_ocr() {
+        let visivel = e("visivel", "link", "https://github.com/kitlugia", "", 1);
+        let mut ocr = e("ocr", "image", "captura", "", 2);
+        ocr.ocr_text = Some("github kitlugia".into());
+        let todos = vec![ocr, visivel];
+        let refs: Vec<&Entry> = todos.iter().collect();
+
+        let (itens, total) = filtrar(&refs, "github kitlugia", "all", 0, 10);
+        assert_eq!(total, 2);
+        assert_eq!(itens[0].id, "visivel");
+        assert_eq!(itens[1].id, "ocr");
     }
 
     #[test]

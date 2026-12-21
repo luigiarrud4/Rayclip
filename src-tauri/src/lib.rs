@@ -21,7 +21,7 @@ mod youtube;
 use clipboard_win::Setter;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use store::{Entry, Store};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -1002,7 +1002,9 @@ async fn set_windows_transparency(app: AppHandle, enable: bool) -> Result<bool, 
                 );
             }
         }
-        Ok(sysinteg::windows_transparency())
+        let enabled = sysinteg::windows_transparency();
+        WINDOWS_TRANSPARENCY.store(enabled, Ordering::Relaxed);
+        Ok(enabled)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1119,6 +1121,9 @@ async fn system_status(app: AppHandle, force: Option<bool>) -> Result<serde_json
         "startupTask": sysinteg::startup_task_active(),
         "elevated": sysinteg::is_elevated(),
         "winTransparency": sysinteg::windows_transparency(),
+        "backdropAvailable": app.get_webview_window("main")
+            .and_then(|win| win.hwnd().ok())
+            .is_some_and(|hwnd| win32::backdrop_translucido_aplicado(hwnd.0 as isize)),
         "encrypted": encrypted_db,
         "degraded": degraded,
         "keyError": key_error,
@@ -1429,6 +1434,9 @@ fn lock_ignores(m: &Mutex<Vec<u32>>) -> std::sync::MutexGuard<'_, Vec<u32>> {
 /// `true` desde a criação (o Tauri mapeia a janela mesmo com `visible: false`),
 /// o que furava qualquer decisão de "mostrar/esconder".
 static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Último estado conhecido dos efeitos de transparência do Windows. A leitura
+/// do registro fica no worker do vigia; a thread da janela só consulta o cache.
+static WINDOWS_TRANSPARENCY: AtomicBool = AtomicBool::new(false);
 
 /// Estado de minimização da janela principal. Não confundir com `SHOWN`: o
 /// Rayclip também é escondido na bandeja/ao perder foco, mas isso não significa
@@ -1614,6 +1622,10 @@ fn ocr_urgent_ids() -> &'static Mutex<std::collections::HashSet<String>> {
     OCR_URGENT_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+fn ocr_ativo(app: &AppHandle) -> bool {
+    lock_settings(&app.state::<AppState>().settings).ocr_enabled
+}
+
 /// Um consumidor único substitui as threads que antes ficavam esperando vagas
 /// do pool. O backfill também é sequencial; assim, capturas rápidas não deixam
 /// centenas de threads de OCR dormindo por até 20 segundos.
@@ -1633,7 +1645,8 @@ fn iniciar_ocr_worker(app: AppHandle) {
                     .or_else(|| queue.pop_front())
             };
             let Some(id) = next else { break };
-            while visible_now(&app)
+            while ocr_ativo(&app)
+                && visible_now(&app)
                 && !ocr_urgent_ids()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1641,13 +1654,19 @@ fn iniciar_ocr_worker(app: AppHandle) {
             {
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
+            if !ocr_ativo(&app) {
+                ocr_pending_ids()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                continue;
+            }
             ocr_urgent_ids()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&id);
-            if let Some(_slot) = acquire_job(20_000) {
-                ocr_one(&app, &id);
-            }
+            let _slot = acquire_job();
+            ocr_one(&app, &id);
             ocr_pending_ids()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1666,6 +1685,9 @@ fn iniciar_ocr_worker(app: AppHandle) {
 
 /// Indexa uma imagem (quem chama já segura uma vaga do pool).
 fn ocr_one(app: &AppHandle, id: &str) -> bool {
+    if !ocr_ativo(app) {
+        return false;
+    }
     // Windows sem o componente de OCR: não marca nada como "já tentado" (a
     // imagem continua pendente e volta a ser indexada se o componente for
     // instalado). Antes isto virava `Some("")` e a imagem ficava "sem texto"
@@ -1722,18 +1744,19 @@ fn ocr_one(app: &AppHandle, id: &str) -> bool {
 /// desistir. Antes eram 700+ threads disputando 2 vagas e desistindo em 20 s,
 /// então o índice nunca terminava e o mesmo trabalho recomeçava a cada início.
 fn start_ocr_backfill(app: AppHandle, ids: Vec<String>) {
-    if ids.is_empty() || !lock_settings(&app.state::<AppState>().settings).ocr_enabled {
+    if ids.is_empty() || !ocr_ativo(&app) {
         return;
     }
     std::thread::spawn(move || {
         for id in ids {
             // Com a janela aberta, cede a CPU: indexar não pode travar a UI.
-            while visible_now(&app) {
+            while ocr_ativo(&app) && visible_now(&app) {
                 std::thread::sleep(std::time::Duration::from_millis(300));
             }
-            let Some(_slot) = acquire_job(600_000) else {
+            if !ocr_ativo(&app) {
                 return;
-            };
+            }
+            let _slot = acquire_job();
             ocr_one(&app, &id);
         }
         log("ocr: backfill concluido");
@@ -1742,14 +1765,17 @@ fn start_ocr_backfill(app: AppHandle, ids: Vec<String>) {
 
 /// Indexa com OCR todas as imagens que ainda não têm texto reconhecido.
 // ---- Limite de trabalhos de indexação em paralelo (OCR/link/miniatura) ------
-static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static JOBS: OnceLock<(Mutex<usize>, std::sync::Condvar)> = OnceLock::new();
 static THUMB_WORKER_RUNNING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static THUMB_QUEUE: std::sync::OnceLock<Mutex<std::collections::VecDeque<String>>> =
     std::sync::OnceLock::new();
 static THUMB_PENDING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::OnceLock::new();
-const THUMB_QUEUE_MAX: usize = 32;
+// A lista pode pedir miniaturas de muitas imagens de uma só vez. Mantém uma
+// fila limitada, mas maior que a de prévias de arquivo selecionadas; o trabalho
+// continua serializado e protegido pelo pool global de duas vagas.
+const THUMB_QUEUE_MAX: usize = 256;
 
 fn thumb_queue() -> &'static Mutex<std::collections::VecDeque<String>> {
     THUMB_QUEUE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
@@ -1762,29 +1788,33 @@ fn thumb_pending() -> &'static Mutex<std::collections::HashSet<String>> {
 struct JobGuard;
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let (active, available) = JOBS.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()));
+        let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        available.notify_one();
     }
 }
 
-/// Pega uma vaga (no máximo 2 trabalhos pesados ao mesmo tempo). Espera até `ms`.
-fn acquire_job(ms: u64) -> Option<JobGuard> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-    loop {
-        if JOBS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
-            return Some(JobGuard);
-        }
-        JOBS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+/// Semáforo de dois trabalhos pesados. A fila espera por notificação em vez de
+/// acordar a cada 150 ms; não descarta OCR/link/miniatura só porque a vaga demorou.
+fn acquire_job() -> JobGuard {
+    let (active, available) = JOBS.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()));
+    let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
+    while *count >= 2 {
+        count = available.wait(count).unwrap_or_else(|e| e.into_inner());
     }
+    *count += 1;
+    JobGuard
 }
 
 /// Miniatura real de arquivo (PDF, vídeo, doc) — gerada só quando o item é
 /// selecionado, nunca para o histórico inteiro.
 #[tauri::command]
-fn thumb_entry(app: AppHandle, _state: State<AppState>, id: String) {
+fn thumb_entry(app: AppHandle, id: String) {
+    enfileirar_thumb(&app, id);
+}
+
+fn enfileirar_thumb(app: &AppHandle, id: String) {
     {
         let mut pending = thumb_pending().lock().unwrap_or_else(|e| e.into_inner());
         if !pending.insert(id.clone()) {
@@ -1798,7 +1828,7 @@ fn thumb_entry(app: AppHandle, _state: State<AppState>, id: String) {
         }
         queue.push_back(id);
     }
-    iniciar_thumb_worker(app);
+    iniciar_thumb_worker(app.clone());
 }
 
 /// Um único consumidor processa miniaturas. Antes, cada mudança rápida de
@@ -1815,9 +1845,8 @@ fn iniciar_thumb_worker(app: AppHandle) {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
             let Some(id) = next else { break };
-            if let Some(_slot) = acquire_job(30_000) {
-                gerar_thumb(&app, &id);
-            }
+            let _slot = acquire_job();
+            gerar_thumb(&app, &id);
             thumb_pending()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1836,44 +1865,68 @@ fn iniciar_thumb_worker(app: AppHandle) {
 
 fn gerar_thumb(app: &AppHandle, id: &str) {
     let st = app.state::<AppState>();
-    let path = {
+    enum Source {
+        Image(Vec<u8>),
+        File(String),
+    }
+    let source = {
         let store = lock_store(&st.store);
         let Some(e) = store.get(id) else { return };
-        // Qualquer entrada originada de arquivo pode usar o provedor do Shell:
-        // ele cobre PDFs, Office, compactados, formatos de imagem/mídia e
-        // extensões futuras instaladas no Windows. Não mantenha uma lista
-        // fechada de `kind`, que deixa formatos como `archive` sem miniatura.
-        if e.has_thumb || e.has_image {
+        if e.has_thumb {
             return;
         }
-        let Some(p) = e.paths.first().cloned() else {
-            return;
-        };
-        if !std::path::Path::new(&p).is_file() {
-            return;
+        // Imagens do clipboard também usam esta fila. Antes, o endpoint
+        // `rayclip.localhost/thumb` decriptava e redimensionava a imagem dentro
+        // do callback síncrono do WebView2, bloqueando a thread de interface.
+        if e.has_image {
+            let Some(bytes) = store.image_bytes(id) else {
+                return;
+            };
+            Source::Image(bytes)
+        } else {
+            // Qualquer entrada originada de arquivo pode usar o provedor do
+            // Shell: PDF, Office, compactados, mídia e extensões futuras.
+            let Some(path) = e.paths.first().cloned() else {
+                return;
+            };
+            if !std::path::Path::new(&path).is_file() {
+                return;
+            }
+            Source::File(path)
         }
-        p
     };
-    let tmp = std::env::temp_dir().join(format!(
-        "rayclip-thumb-{}-{}.png",
-        linkmeta::short_hash(&path),
-        std::process::id()
-    ));
-    let Some(_png) = thumbs::file_thumb(std::path::Path::new(&path), &tmp, 512) else {
-        log(&format!("thumb: sem miniatura para {path}"));
-        return;
+    let (bytes, label) = match source {
+        Source::Image(source) => {
+            let Some(thumb) = thumbs::thumb_from_bytes(&source, 64) else {
+                log(&format!("thumb: não foi possível decodificar imagem {id}"));
+                return;
+            };
+            (thumb, format!("imagem {id}"))
+        }
+        Source::File(path) => {
+            let tmp = std::env::temp_dir().join(format!(
+                "rayclip-thumb-{}-{}.png",
+                linkmeta::short_hash(&path),
+                std::process::id()
+            ));
+            let Some(_png) = thumbs::file_thumb(std::path::Path::new(&path), &tmp, 512) else {
+                log(&format!("thumb: sem miniatura para {path}"));
+                return;
+            };
+            let bytes = std::fs::read(&tmp).unwrap_or_default();
+            let _ = std::fs::remove_file(&tmp);
+            if bytes.is_empty() {
+                return;
+            }
+            (bytes, path)
+        }
     };
-    let bytes = std::fs::read(&tmp).unwrap_or_default();
-    let _ = std::fs::remove_file(&tmp);
-    if bytes.is_empty() {
-        return;
-    }
     {
         let state = app.state::<AppState>();
         let mut store = lock_store(&state.store);
         store.put_thumb(id, &bytes);
     }
-    log(&format!("thumb: {path}"));
+    log(&format!("thumb: {label}"));
     notify_changed(app);
 }
 
@@ -1934,9 +1987,8 @@ fn iniciar_link_worker(app: AppHandle) {
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
             let Some((id, forcar)) = next else { break };
-            if let Some(_slot) = acquire_job(30_000) {
-                buscar_metadados_link(&app, &id, forcar);
-            }
+            let _slot = acquire_job();
+            buscar_metadados_link(&app, &id, forcar);
             link_pending_ids()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1955,6 +2007,12 @@ fn iniciar_link_worker(app: AppHandle) {
 
 /// Busca os metadados de um link (executada pelo consumidor único da fila).
 fn buscar_metadados_link(app: &AppHandle, id: &str, forcar: bool) {
+    let state = app.state::<AppState>();
+    let cfg = lock_settings(&state.settings);
+    if !cfg.link_previews || cfg.offline_mode {
+        return;
+    }
+    drop(cfg);
     let url = {
         let state = app.state::<AppState>();
         let store = lock_store(&state.store);
@@ -4299,6 +4357,23 @@ async fn youtube_cancel_download() -> Result<bool, String> {
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn youtube_probe_sizes(
+    app: AppHandle,
+    url: String,
+) -> Result<Option<youtube::MediaSizes>, String> {
+    tauri::async_runtime::spawn_blocking(move || youtube::probe_sizes(app, url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn youtube_cancel_probe() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(youtube::cancel_probe)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Debug)]
 struct Bounds {
     x: f64,
@@ -4485,8 +4560,40 @@ fn show_window(app: &AppHandle) {
                 win32::faixa_nc(h.0 as isize)
             ));
             win32::force_foreground(h.0 as isize);
+            // Mostrar/reaplicar estilos pode devolver o backdrop ao estado AUTO.
+            // Só escreve quando a consulta confirma que o efeito foi perdido.
+            reaplicar_vidro_se_necessario(app, &win);
+            let backdrop_available = win32::backdrop_translucido_aplicado(h.0 as isize);
+            let _ = app.emit(
+                "system:backdrop",
+                serde_json::json!({ "available": backdrop_available }),
+            );
         }
         let _ = app.emit("clipboard:focus", ());
+    }
+}
+
+/// Reaplica o efeito depois de o Tauri mostrar/reestilizar a janela. A leitura
+/// de HKCU é feita pelo vigia e mantida em cache para não bloquear a UI.
+fn reaplicar_vidro_se_necessario(app: &AppHandle, win: &tauri::WebviewWindow) {
+    if !WINDOWS_TRANSPARENCY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let (translucent, escuro) = {
+        let cfg = lock_settings(&state.settings);
+        (cfg.translucent, cfg.theme != "light")
+    };
+    if !translucent {
+        return;
+    }
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    if !win32::backdrop_translucido_aplicado(hwnd.0 as isize) {
+        win32::reaplica_vidro(hwnd.0 as isize, escuro);
     }
 }
 
@@ -4513,6 +4620,7 @@ fn vigia_estado(app: AppHandle) {
         // a interface precisa saber — o `data-translucency` do CSS depende disso
         // e antes ficava preso ao valor do arranque até reiniciar.
         let mut transparenciavista = sysinteg::windows_transparency();
+        WINDOWS_TRANSPARENCY.store(transparenciavista, Ordering::Relaxed);
         loop {
             std::thread::sleep(Duration::from_secs(30));
             // 1) Atalhos globais.
@@ -4545,6 +4653,7 @@ fn vigia_estado(app: AppHandle) {
             }
             // 3) Efeitos de transparência do Windows mudaram por fora?
             let agora_trans = sysinteg::windows_transparency();
+            WINDOWS_TRANSPARENCY.store(agora_trans, Ordering::Relaxed);
             if agora_trans != transparenciavista {
                 transparenciavista = agora_trans;
                 log(&format!(
@@ -4596,19 +4705,20 @@ fn vigia_estado(app: AppHandle) {
                         .translucent
                 })
                 .unwrap_or(false)
-                && sysinteg::windows_transparency();
+                && agora_trans;
             if quer_vidro {
                 if let Some(win) = app.get_webview_window("main") {
                     if let Ok(h) = win.hwnd() {
-                        // Consulta barata; a escrita (33 ms medidos) só quando o
-                        // DWM de fato largou o vidro. **Qualquer** valor que não
-                        // seja acrílico (3) conta como perdido — 1 (nenhum), 2
-                        // (Mica, que amostra o papel de parede) etc. `-1` é a
-                        // consulta falhando (Windows sem o atributo): aí não há o
-                        // que reaplicar, e o plano B legado já cobre.
-                        let tipo = win32::backdrop_tipo(h.0 as isize);
-                        if tipo != 3 && tipo != -1 {
-                            log("vigia: vidro perdido -> reaplicando o acrilico");
+                        // Consulta barata; a escrita só quando o DWM não informa
+                        // Acrylic. `-1` também precisa passar pela recuperação:
+                        // Windows 10/11 anterior ao 22H2 não implementa o atributo
+                        // 38 e usa SetWindowCompositionAttribute como fallback.
+                        if !win32::backdrop_translucido_aplicado(h.0 as isize) {
+                            let (query_hr, tipo) = win32::backdrop_tipo_detalhado(h.0 as isize);
+                            log(&format!(
+                                "vigia: vidro não confirmado (query_hr=0x{:08x}, tipo={tipo}) -> recuperação",
+                                query_hr as u32
+                            ));
                             let escuro = app
                                 .try_state::<AppState>()
                                 .map(|st| {
@@ -4616,9 +4726,13 @@ fn vigia_estado(app: AppHandle) {
                                         != "light"
                                 })
                                 .unwrap_or(true);
-                            if agora_trans {
-                                win32::reaplica_vidro(h.0 as isize, escuro);
-                            }
+                            win32::reaplica_vidro(h.0 as isize, escuro);
+                            let _ = app.emit(
+                                "system:backdrop",
+                                serde_json::json!({
+                                    "available": win32::backdrop_translucido_aplicado(h.0 as isize)
+                                }),
+                            );
                         }
                     }
                 }
@@ -5115,28 +5229,107 @@ fn capture_cycle(app: &AppHandle) {
     }
 }
 
+const CAPTURE_QUEUE_MAX_ITEMS: usize = 6;
+const CAPTURE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
+
+struct CaptureQueueItem {
+    sequence: u32,
+    captured: capture::Captured,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct CaptureQueue {
+    items: std::collections::VecDeque<CaptureQueueItem>,
+    bytes: usize,
+}
+
+fn captured_payload_bytes(captured: &capture::Captured) -> usize {
+    match captured {
+        capture::Captured::Files(paths) => paths.iter().map(String::len).sum(),
+        capture::Captured::Image(bytes) | capture::Captured::Gif(bytes) => bytes.len(),
+        capture::Captured::Text { text, html, rtf } => text
+            .len()
+            .saturating_add(html.as_ref().map_or(0, String::len))
+            .saturating_add(rtf.as_ref().map_or(0, String::len)),
+    }
+}
+
+fn enqueue_capture(
+    queue: &Arc<(Mutex<CaptureQueue>, std::sync::Condvar)>,
+    sequence: u32,
+    captured: capture::Captured,
+) -> Result<usize, usize> {
+    let bytes = captured_payload_bytes(&captured);
+    if bytes > CAPTURE_QUEUE_MAX_BYTES {
+        return Err(bytes);
+    }
+    let (lock, ready) = &**queue;
+    let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut discarded = 0usize;
+    while pending.items.len() >= CAPTURE_QUEUE_MAX_ITEMS
+        || pending.bytes.saturating_add(bytes) > CAPTURE_QUEUE_MAX_BYTES
+    {
+        let Some(old) = pending.items.pop_front() else {
+            break;
+        };
+        pending.bytes = pending.bytes.saturating_sub(old.bytes);
+        discarded += 1;
+    }
+    pending.bytes = pending.bytes.saturating_add(bytes);
+    pending.items.push_back(CaptureQueueItem {
+        sequence,
+        captured,
+        bytes,
+    });
+    ready.notify_one();
+    Ok(discarded)
+}
+
 fn start_watcher(app: AppHandle) {
     LAST_SEQ.store(win32::sequence_number(), Ordering::SeqCst);
-    // O callback lê os bytes imediatamente e envia o snapshot completo ao
-    // worker. Enfileirar apenas `()` fazia o worker ler um clipboard já
-    // substituído quando uma captura anterior demorava (imagem, por exemplo).
-    let (tx, rx) = std::sync::mpsc::channel::<(u32, capture::Captured)>();
-    let tx_listener = tx.clone();
+    // O callback lê os bytes imediatamente para não capturar um clipboard já
+    // substituído. A fila é limitada por quantidade e bytes: o canal antigo era
+    // ilimitado e podia reter muitas imagens de 64 MiB se a gravação atrasasse.
+    let queue = Arc::new((
+        Mutex::new(CaptureQueue::default()),
+        std::sync::Condvar::new(),
+    ));
+    let queue_listener = queue.clone();
     let app_listener = app.clone();
     win32::on_clipboard_change(move || {
         if let Some(snapshot) = capture_snapshot(&app_listener) {
-            if tx_listener.send(snapshot).is_err() {
-                log("capture: worker de snapshots encerrou");
+            let (sequence, captured) = snapshot;
+            match enqueue_capture(&queue_listener, sequence, captured) {
+                Ok(discarded) if discarded > 0 => log(&format!(
+                    "capture: fila limitada; descartados {discarded} snapshots antigos para preservar memória"
+                )),
+                Err(bytes) => log(&format!(
+                    "capture: snapshot descartado acima do limite da fila ({bytes} bytes)"
+                )),
+                _ => {}
             }
         }
     });
 
     // Decodificação, geração de miniaturas e gravação nunca bloqueiam a janela
-    // message-only; o canal preserva a ordem e o conteúdo de cada snapshot.
+    // message-only; a fila preserva a ordem dos snapshots que couberam no limite.
     let app_worker = app.clone();
-    std::thread::spawn(move || {
-        while let Ok((seq, captured)) = rx.recv() {
-            process_capture(&app_worker, seq, captured);
+    std::thread::spawn(move || loop {
+        let item = {
+            let (lock, ready) = &*queue;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while pending.items.is_empty() {
+                pending = ready.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            let item = pending.items.pop_front();
+            if let Some(item) = item.as_ref() {
+                pending.bytes = pending.bytes.saturating_sub(item.bytes);
+            }
+            item
+        };
+        if let Some(item) = item {
+            process_capture(&app_worker, item.sequence, item.captured);
         }
     });
 
@@ -5524,37 +5717,30 @@ pub fn run() {
             let bytes = {
                 let t0 = std::time::Instant::now();
                 let state = app.state::<AppState>();
-                let (cached, full) = {
+                let (cached, image_without_thumb) = {
                     let store = lock_store(&state.store);
                     match kind {
-                        "thumb" => match store.thumb_bytes(id) {
-                            Some(t) => (Some(t), None),
-                            // Sem miniatura guardada: gera a partir da imagem.
-                            None => (None, store.image_bytes(id)),
-                        },
-                        _ => (store.image_bytes(id), None),
+                        "thumb" => (
+                            store.thumb_bytes(id),
+                            store.get(id).is_some_and(|entry| entry.has_image),
+                        ),
+                        _ => (store.image_bytes(id), false),
                     }
                 };
-                // Decriptação SQLCipher no thread da UI (§8.87): imagem grande
-                // + lock disputado = congelamento. Registro para diagnóstico.
+                // Este handler já está em `spawn_blocking` (protocolo assíncrono
+                // do Tauri). Mantém o tempo de leitura/lock medido sem atribuir
+                // incorretamente esse custo à thread de interface.
                 let ms = t0.elapsed().as_millis();
                 if ms > 100 {
                     log(&format!("protocolo: /{kind}/{id} leu o banco em {ms} ms"));
                 }
-                match (cached, full) {
-                    (Some(b), _) => Some(b),
-                    (None, Some(src)) => {
-                        // Fora do lock: decodificar/redimensionar leva centenas
-                        // de ms em imagens grandes.
-                        let th = thumbs::thumb_from_bytes(&src, 64);
-                        if let Some(t) = th.as_ref() {
-                            let mut store = lock_store(&state.store);
-                            store.put_thumb(id, t);
-                        }
-                        th
-                    }
-                    (None, None) => None,
+                if kind == "thumb" && cached.is_none() && image_without_thumb {
+                    // A miniatura é preparada pela fila limitada. O endpoint
+                    // retorna rápido; `hasThumb` muda após persistência e a URL
+                    // ganha `ready=1`, forçando o WebView a buscá-la novamente.
+                    enfileirar_thumb(&app, id.to_string());
                 }
+                cached
             };
             match bytes {
                 Some(bytes) => {
@@ -5644,6 +5830,8 @@ pub fn run() {
             youtube_pick_folder,
             youtube_download,
             youtube_cancel_download,
+            youtube_probe_sizes,
+            youtube_cancel_probe,
             update_check,
             update_install,
             get_settings,
@@ -5717,7 +5905,13 @@ pub fn run() {
                     let hr = win32::sem_moldura(h.0 as isize);
                     log(&format!("moldura: subclasse instalada, dwm=0x{hr:08x}"));
                     // Mica (translúcido) já no primeiro desenho, sem "flash".
-                    let blur = cfg.translucent && sysinteg::windows_transparency();
+                    let efeitos_windows = sysinteg::windows_transparency();
+                    WINDOWS_TRANSPARENCY.store(efeitos_windows, Ordering::Relaxed);
+                    let blur = cfg.translucent && efeitos_windows;
+                    log(&format!(
+                        "vidro: startup windows_transparency={} configuracao_translucent={} fallback_css={}",
+                        efeitos_windows, cfg.translucent, !blur
+                    ));
                     win32::apply_backdrop(
                         h.0 as isize,
                         if blur { 2 } else { 1 },
@@ -5734,8 +5928,19 @@ pub fn run() {
                     let _ = win.show();
                     let _ = win.set_focus();
                     set_shown(true);
+                    reaplicar_vidro_se_necessario(app.handle(), &win);
                 } else {
                     log("inicio: janela na bandeja (use --open para abrir na tela)");
+                }
+
+                // Versão do WebView2 e drivers de vídeo ajudam a comparar
+                // máquinas com o mesmo build do Windows. WMI roda em worker e
+                // tem timeout de 4 s; nunca atrasa a abertura da interface.
+                {
+                    std::thread::spawn(|| match sysinteg::render_stack_info() {
+                        Some(info) => log(&format!("render-stack: {info}")),
+                        None => log("render-stack: GPU/WebView2 indisponível ou diagnóstico excedeu 4 s"),
+                    });
                 }
 
                 // Vigia do renderizador (§8.43): sem batida de heartbeat por
@@ -6239,6 +6444,35 @@ mod arrasto {
         let f = arquivo_de_teste("rayclip-texto.txt", 10);
         assert_eq!(resposta_midia(&f, None).status(), 415);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn fila_de_clipboard_e_limitada_e_preserva_snapshots_mais_recentes() {
+        let queue = Arc::new((
+            Mutex::new(CaptureQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        for sequence in 0..=CAPTURE_QUEUE_MAX_ITEMS as u32 {
+            let captured = capture::Captured::Text {
+                text: format!("x{sequence}"),
+                html: None,
+                rtf: None,
+            };
+            let discarded = enqueue_capture(&queue, sequence, captured).unwrap();
+            assert_eq!(
+                discarded,
+                usize::from(sequence == CAPTURE_QUEUE_MAX_ITEMS as u32)
+            );
+        }
+        let (lock, _) = &*queue;
+        let pending = lock.lock().unwrap();
+        assert_eq!(pending.items.len(), CAPTURE_QUEUE_MAX_ITEMS);
+        assert_eq!(pending.items.front().unwrap().sequence, 1);
+        assert_eq!(
+            pending.items.back().unwrap().sequence,
+            CAPTURE_QUEUE_MAX_ITEMS as u32
+        );
+        assert_eq!(pending.bytes, CAPTURE_QUEUE_MAX_ITEMS * 2);
     }
 
     /// Capas de link (`/cover/`) têm mime que o nome do arquivo não revela

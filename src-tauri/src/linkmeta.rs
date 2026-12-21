@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 const ICON_MAX: usize = 400_000;
 
 /// Versão do buscador de metadados (ver `LinkMeta::fetch_v`).
-pub const FETCH_VERSION: u32 = 7;
+pub const FETCH_VERSION: u32 = 8;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
@@ -305,10 +305,10 @@ fn http_get_final(url: &str, max: usize) -> Option<(String, String, Vec<u8>)> {
     let ctype = resp.header("content-type").unwrap_or("").to_string();
     let mut buf: Vec<u8> = Vec::new();
     resp.into_reader()
-        .take(max as u64)
+        .take(max.saturating_add(1) as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    if buf.is_empty() {
+    if buf.is_empty() || buf.len() > max {
         return None;
     }
     Some((final_url, ctype, buf))
@@ -481,10 +481,6 @@ pub fn titulo_ruim(t: &str) -> bool {
     RUINS.iter().any(|r| s.contains(r))
 }
 
-fn get_html(url: &str) -> Option<ureq::Response> {
-    pedir(url, false, true).map(|(_, r)| r)
-}
-
 /// Metadados mínimos quando a página não responde (bloqueio, timeout, 403):
 /// host + favicon do domínio já bastam para a linha e o cartão não ficarem
 /// genéricos — e a entrada deixa de ser re-tentada a cada abertura.
@@ -537,28 +533,10 @@ fn norm_url(u: &str) -> String {
 }
 
 fn resolve(base: &str, href: &str) -> String {
-    let href = href.trim();
-    if href.starts_with("http://") || href.starts_with("https://") {
-        return href.to_string();
-    }
-    let (scheme, rest) = match base.split_once("://") {
-        Some((s, r)) => (s, r),
-        None => ("https", base),
-    };
-    if let Some(stripped) = href.strip_prefix("//") {
-        return format!("{scheme}://{stripped}");
-    }
-    let origin_end = rest.find('/').unwrap_or(rest.len());
-    let origin = &rest[..origin_end];
-    if href.starts_with('/') {
-        return format!("{scheme}://{origin}{href}");
-    }
-    let path = &rest[origin_end..];
-    let dir = match path.rfind('/') {
-        Some(i) => &path[..=i],
-        None => "/",
-    };
-    format!("{scheme}://{origin}{dir}{href}")
+    url::Url::parse(base)
+        .and_then(|base| base.join(href.trim()))
+        .map(|resolved| resolved.to_string())
+        .unwrap_or_else(|_| href.trim().to_string())
 }
 
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
@@ -661,35 +639,217 @@ fn unescape(s: &str) -> String {
     out
 }
 
-fn meta_content(html: &str, keys: &[&str]) -> Option<String> {
+/// Lê metadados por nome exato, aceitando `property`, `name` e `itemprop`.
+/// O parser antigo procurava a chave como substring e podia confundir
+/// `og:image:width` com `og:image`, além de depender da ordem dos atributos.
+fn meta_values(html: &str, keys: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
     for key in keys {
         let mut from = 0usize;
-        while let Some(i) = find_ci(&html[from..], key) {
-            let pos = from + i;
-            // Um '<' ausente aqui nao pode abortar TODAS as buscas
-            // (era o `?`): so esta ocorrencia da chave e invalida.
-            let start = match html[..pos].rfind('<') {
-                Some(v) => v,
-                None => {
-                    from = pos + 1;
-                    continue;
-                }
+        while from < html.len() {
+            let Some(i) = find_ci(&html[from..], "<meta") else {
+                break;
             };
-            let end = match html[pos..].find('>') {
-                Some(e) => pos + e,
-                None => break,
+            let start = from + i;
+            let after = start + 5;
+            if html
+                .as_bytes()
+                .get(after)
+                .is_some_and(|c| !c.is_ascii_whitespace() && *c != b'>' && *c != b'/')
+            {
+                from = after;
+                continue;
+            }
+            let Some(rel_end) = html[after..].find('>') else {
+                break;
             };
+            let end = after + rel_end;
             let tag = &html[start..end];
-            if let Some(v) = attr_value(tag, "content") {
-                let v = unescape(v.trim());
-                if !v.is_empty() {
-                    return Some(v);
+            let nome = attr_value(tag, "property")
+                .or_else(|| attr_value(tag, "name"))
+                .or_else(|| attr_value(tag, "itemprop"));
+            if nome
+                .as_deref()
+                .is_some_and(|nome| nome.eq_ignore_ascii_case(key))
+            {
+                if let Some(value) = attr_value(tag, "content") {
+                    let value = unescape(value.trim());
+                    if !value.is_empty() && !values.contains(&value) {
+                        values.push(value);
+                    }
                 }
             }
             from = end + 1;
         }
     }
-    None
+    values
+}
+
+fn meta_content(html: &str, keys: &[&str]) -> Option<String> {
+    meta_values(html, keys).into_iter().next()
+}
+
+fn json_ld_scalar(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Array(items) => items.iter().find_map(json_ld_scalar),
+        serde_json::Value::Object(object) => ["url", "contentUrl", "thumbnailUrl"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(json_ld_scalar)),
+        _ => None,
+    }
+}
+
+fn json_ld_scalars(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(value) if !value.trim().is_empty() => {
+            vec![value.trim().to_string()]
+        }
+        serde_json::Value::Array(items) => items.iter().flat_map(json_ld_scalars).collect(),
+        serde_json::Value::Object(object) => ["url", "contentUrl", "thumbnailUrl"]
+            .iter()
+            .filter_map(|key| object.get(*key))
+            .flat_map(json_ld_scalars)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn json_ld_find(value: &serde_json::Value, keys: &[&str], out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for key in keys {
+                if let Some(values) = object
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| json_ld_scalars(value))
+                {
+                    for value in values {
+                        if !out.contains(&value) {
+                            out.push(value);
+                        }
+                    }
+                }
+            }
+            for value in object.values() {
+                json_ld_find(value, keys, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                json_ld_find(item, keys, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extrai dados estruturados Schema.org sem executar JavaScript da página.
+/// Vários sites publicam `name`, `description` e `image` apenas em JSON-LD.
+fn json_ld_values(html: &str, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(i) = find_ci(&html[from..], "<script") {
+        let start = from + i;
+        let Some(open_end_rel) = html[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel;
+        let tag = &html[start..=open_end];
+        let is_json_ld =
+            attr_value(tag, "type").is_some_and(|t| t.eq_ignore_ascii_case("application/ld+json"));
+        let Some(close_rel) = find_ci(&html[open_end + 1..], "</script") else {
+            break;
+        };
+        let close = open_end + 1 + close_rel;
+        if is_json_ld {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&html[open_end + 1..close])
+            {
+                json_ld_find(&value, keys, &mut out);
+            }
+        }
+        from = close + 8;
+    }
+    out
+}
+
+/// Microdata Schema.org: aceita `itemprop` em qualquer elemento (não apenas
+/// `<meta>`), inclusive imagens/vídeos cujo valor está em `src`, `poster` ou
+/// `content`. Não interpreta HTML como código e limita-se ao documento já
+/// recebido pelo fetcher.
+fn microdata_values(html: &str, keys: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(relative) = find_ci(&html[from..], "<") {
+        let start = from + relative;
+        let Some(end_relative) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + end_relative;
+        let tag = &html[start..=end];
+        if tag.starts_with("</") || tag.starts_with("<!") || tag.starts_with("<?") {
+            from = end + 1;
+            continue;
+        }
+        let name = attr_value(tag, "itemprop");
+        if name.as_deref().is_some_and(|value| {
+            value
+                .split_ascii_whitespace()
+                .any(|token| keys.iter().any(|key| token.eq_ignore_ascii_case(key)))
+        }) {
+            let value = [
+                "content", "href", "src", "data-src", "poster", "datetime", "value",
+            ]
+            .iter()
+            .find_map(|attribute| attr_value(tag, attribute))
+            .map(|value| unescape(value.trim()))
+            .filter(|value| !value.is_empty());
+            if let Some(value) = value {
+                if !out.contains(&value) {
+                    out.push(value);
+                }
+            } else if let Some(tag_name) = tag
+                .get(1..)
+                .and_then(|value| {
+                    value
+                        .split(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                        .next()
+                })
+                .filter(|value| !value.is_empty())
+            {
+                let close = format!("</{tag_name}");
+                if let Some(close_relative) = find_ci(&html[end + 1..], &close) {
+                    let raw = &html[end + 1..end + 1 + close_relative];
+                    let mut plain = String::with_capacity(raw.len());
+                    let mut in_tag = false;
+                    for character in raw.chars() {
+                        match character {
+                            '<' => in_tag = true,
+                            '>' => in_tag = false,
+                            _ if !in_tag => plain.push(character),
+                            _ => {}
+                        }
+                    }
+                    let value = unescape(plain.trim());
+                    if !value.is_empty() && !out.contains(&value) {
+                        out.push(value);
+                    }
+                }
+            }
+        }
+        from = end + 1;
+    }
+    out
+}
+
+fn structured_values(html: &str, keys: &[&str]) -> Vec<String> {
+    let mut values = json_ld_values(html, keys);
+    for value in microdata_values(html, keys) {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+    values
 }
 
 fn html_title(html: &str) -> Option<String> {
@@ -759,6 +919,58 @@ fn find_icon(html: &str) -> Option<String> {
         from = e + 1;
     }
     best.map(|(_, href)| href)
+}
+
+/// Descobre o endpoint oEmbed declarado pelo próprio site. O protocolo é
+/// especialmente útil em plataformas que não publicam `og:image` completo.
+fn find_oembed(html: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(i) = find_ci(&html[from..], "<link") {
+        let start = from + i;
+        let Some(rel_end) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_end;
+        let tag = &html[start..end];
+        let rel = attr_value(tag, "rel").unwrap_or_default();
+        let tipo = attr_value(tag, "type").unwrap_or_default();
+        let alternativo = rel
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("alternate"));
+        let json = tipo.to_ascii_lowercase().contains("json")
+            && tipo.to_ascii_lowercase().contains("oembed");
+        if alternativo && json {
+            if let Some(href) = attr_value(tag, "href") {
+                if !href.trim().is_empty() {
+                    return Some(href);
+                }
+            }
+        }
+        from = end + 1;
+    }
+    None
+}
+
+fn fetch_oembed(page_url: &str, html: &str) -> Option<serde_json::Value> {
+    let endpoint = resolve(page_url, &find_oembed(html)?);
+    if !url_permitida(&endpoint) {
+        return None;
+    }
+    let (ctype, bytes) = http_get(&endpoint, 256_000)?;
+    if !ctype.to_ascii_lowercase().contains("json") {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn oembed_field(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    keys.iter().find_map(|key| {
+        object
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+            .and_then(|(_, value)| json_ld_scalar(value))
+    })
 }
 
 /// A capa é um vídeo (mp4/mov ou webm)?
@@ -1131,22 +1343,25 @@ fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Página HTML: ureq primeiro (rápido, sem dependência); se o site recusar o
 /// cliente Rust (403), tenta de novo pelo curl do Windows.
-fn page_html(url: &str, max: usize) -> Option<(String, Vec<u8>)> {
-    if let Some(resp) = get_html(url) {
+fn page_html(url: &str, max: usize) -> Option<(String, String, Vec<u8>)> {
+    if let Some((final_url, resp)) = pedir(url, false, true) {
         use std::io::Read;
         let ct = resp.header("content-type").unwrap_or("").to_string();
         let mut body: Vec<u8> = Vec::new();
         if resp
             .into_reader()
-            .take(max as u64)
+            .take(max.saturating_add(1) as u64)
             .read_to_end(&mut body)
             .is_ok()
             && !body.is_empty()
+            && body.len() <= max
         {
-            return Some((ct, body));
+            return Some((final_url, ct, body));
         }
     }
-    curl_get(url, max)
+    // curl não segue redirects: se o cliente Rust não conseguiu, o fallback
+    // conserva a URL original e não abre uma segunda política de redirects.
+    curl_get(url, max).map(|(ct, body)| (url.to_string(), ct, body))
 }
 
 /// Busca (uma vez) os metadados de um link. A capa vem como data URL (nada é
@@ -1189,7 +1404,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         return Some(meta);
     }
 
-    let (ctype, body): (String, Vec<u8>) = page_html(&url, 2_500_000)?;
+    let (base_url, ctype, body) = page_html(&url, 2_500_000)?;
     if !ctype.is_empty() && !is_html(&ctype) {
         // Cabeçalho dizia HTML mas veio um arquivo (CDN): linha com host+ícone.
         return Some(LinkMeta {
@@ -1205,6 +1420,28 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         return None;
     }
     let html = String::from_utf8_lossy(&body).into_owned();
+    let tem_titulo = meta_content(&html, &["og:title", "twitter:title", "title"]).is_some()
+        || !structured_values(&html, &["headline", "name"]).is_empty();
+    let tem_imagem = !meta_values(
+        &html,
+        &[
+            "og:image",
+            "og:image:url",
+            "twitter:image",
+            "twitter:image:src",
+            "image",
+        ],
+    )
+    .is_empty()
+        || !structured_values(&html, &["thumbnailUrl", "image", "thumbnail", "contentUrl"])
+            .is_empty();
+    // Só consulta o endpoint adicional quando a página deixou algum dado
+    // importante de fora; sites comuns continuam com uma única requisição.
+    let oembed = if !tem_titulo || !tem_imagem {
+        fetch_oembed(&base_url, &html)
+    } else {
+        None
+    };
 
     let mut meta = LinkMeta {
         url: Some(url.clone()),
@@ -1212,18 +1449,36 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         // pro meu PC") em vez de "<title> - YouTube"; a página, sem cookies de
         // consentimento, às vezes vem vazia de metadados.
         title: youtube_title(&url)
-            .or_else(|| meta_content(&html, &["og:title", "twitter:title"]))
+            .or_else(|| meta_content(&html, &["og:title", "twitter:title", "title"]))
+            .or_else(|| {
+                structured_values(&html, &["headline", "name"])
+                    .into_iter()
+                    .next()
+            })
+            .or_else(|| oembed.as_ref().and_then(|v| oembed_field(v, &["title"])))
             .or_else(|| html_title(&html)),
         tried: true,
         description: meta_content(
             &html,
-            &[
-                "og:description",
-                "name=\"description\"",
-                "twitter:description",
-            ],
-        ),
-        site_name: meta_content(&html, &["og:site_name"]).or_else(|| Some(host_of(&url))),
+            &["og:description", "description", "twitter:description"],
+        )
+        .or_else(|| {
+            structured_values(&html, &["description"])
+                .into_iter()
+                .next()
+        })
+        .or_else(|| {
+            oembed
+                .as_ref()
+                .and_then(|v| oembed_field(v, &["description"]))
+        }),
+        site_name: meta_content(&html, &["og:site_name", "application-name"])
+            .or_else(|| {
+                oembed
+                    .as_ref()
+                    .and_then(|v| oembed_field(v, &["provider_name"]))
+            })
+            .or_else(|| Some(host_of(&base_url))),
         icon: None,
         image_path: None,
         cover_video: false,
@@ -1241,7 +1496,7 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
 
     // favicon: guardado em disco, servido por `http://rayclip.localhost/fav/<host>`
     // (antes ia como data URL em cada entrada, engordando toda listagem).
-    meta.icon = resolve_icon(media, &url, find_icon(&html));
+    meta.icon = resolve_icon(media, &base_url, find_icon(&html));
 
     // capa: og:image ou, para vídeos, a miniatura do provedor
     // Capa: og:image da página; para YouTube, também as miniaturas do vídeo
@@ -1254,32 +1509,56 @@ pub fn fetch(url: &str, media: &std::path::Path) -> Option<LinkMeta> {
         candidatos.push(direto);
     }
     // 2. Metadados da página.
-    let og_img = meta_content(&html, &["og:image:secure_url", "og:image", "twitter:image"]);
-    let og_vid = meta_content(&html, &["og:video:secure_url", "og:video:url", "og:video"]);
-    let imagem_animada = og_img.as_deref().is_some_and(|u| {
+    let mut imagens = meta_values(
+        &html,
+        &[
+            "og:image:secure_url",
+            "og:image:url",
+            "og:image",
+            "twitter:image",
+            "twitter:image:src",
+            "image",
+        ],
+    );
+    imagens.extend(structured_values(
+        &html,
+        &["thumbnailUrl", "image", "thumbnail", "contentUrl"],
+    ));
+    if let Some(thumbnail) = oembed
+        .as_ref()
+        .and_then(|v| oembed_field(v, &["thumbnail_url", "thumbnailUrl"]))
+    {
+        imagens.push(thumbnail);
+    }
+    imagens.dedup();
+    let mut videos = meta_values(
+        &html,
+        &[
+            "og:video:secure_url",
+            "og:video:url",
+            "og:video",
+            "twitter:player:stream",
+        ],
+    );
+    videos.extend(structured_values(&html, &["contentUrl", "embedUrl"]));
+    let imagem_animada = imagens.iter().any(|u| {
         let l = u.to_ascii_lowercase();
         l.contains(".gif") || l.contains(".webp")
     });
     // 3. Página de GIF: o `og:video` (mp4/webm do loop) vem **antes** do gif —
     //    baixa rápido e toca sem decodificar 20 MB de GIF.
     if imagem_animada {
-        if let Some(v) = &og_vid {
-            candidatos.push(v.clone());
-        }
+        candidatos.append(&mut videos);
     }
-    if let Some(img) = &og_img {
-        candidatos.push(img.clone());
-    }
+    candidatos.append(&mut imagens);
     if !imagem_animada {
-        if let Some(v) = &og_vid {
-            candidatos.push(v.clone());
-        }
+        candidatos.append(&mut videos);
     }
     if let Some(id) = youtube_id(&url) {
         candidatos.push(format!("https://i.ytimg.com/vi/{id}/maxresdefault.jpg"));
         candidatos.push(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"));
     }
-    if let Some((url_capa, video, gif)) = baixar_capa(media, &url, &candidatos) {
+    if let Some((url_capa, video, gif)) = baixar_capa(media, &base_url, &candidatos) {
         meta.image_path = Some(url_capa);
         meta.cover_video = video;
         meta.cover_gif = gif;
@@ -1418,6 +1697,40 @@ mod testes {
     }
 
     #[test]
+    fn oembed_descobre_endpoint_json_sem_depender_da_ordem_dos_atributos() {
+        let html = concat!(
+            "<link href='/embed?url=x' type='application/json+oembed' rel='alternate'>",
+            "<link rel='icon' href='/favicon.ico'>"
+        );
+        assert_eq!(find_oembed(html).as_deref(), Some("/embed?url=x"));
+        assert_eq!(
+            resolve("https://example.com/post/1", "/embed?url=x"),
+            "https://example.com/embed?url=x"
+        );
+    }
+
+    #[test]
+    fn oembed_le_campos_padronizados_de_provedor_e_miniatura() {
+        let value = serde_json::json!({
+            "title": "Post incorporável",
+            "provider_name": "Site de teste",
+            "thumbnail_url": "https://cdn.example.com/post.jpg"
+        });
+        assert_eq!(
+            oembed_field(&value, &["title"]).as_deref(),
+            Some("Post incorporável")
+        );
+        assert_eq!(
+            oembed_field(&value, &["provider_name"]).as_deref(),
+            Some("Site de teste")
+        );
+        assert_eq!(
+            oembed_field(&value, &["thumbnail_url"]).as_deref(),
+            Some("https://cdn.example.com/post.jpg")
+        );
+    }
+
+    #[test]
     fn registrable_usa_public_suffix_list_completa() {
         assert_eq!(registrable("cdn.discordapp.com"), "discordapp.com");
         assert_eq!(registrable("www.exemplo.com.br"), "exemplo.com.br");
@@ -1438,6 +1751,134 @@ mod testes {
             "content='Titulo'>"
         );
         assert_eq!(meta_content(html, &["og:title"]).as_deref(), Some("Titulo"));
+    }
+
+    #[test]
+    fn metadados_aceitam_atributos_em_ordem_variada_e_chaves_exatas() {
+        let html = concat!(
+            "<meta content='1200' property='og:image:width'>",
+            "<meta content='/capa-1.jpg' PROPERTY='og:image'>",
+            "<meta name='twitter:image:src' content='/capa-2.jpg'>",
+            "<meta itemprop='image' content='/capa-3.jpg'>",
+        );
+        assert_eq!(
+            meta_values(
+                html,
+                &[
+                    "og:image:secure_url",
+                    "og:image:url",
+                    "og:image",
+                    "twitter:image:src",
+                    "image"
+                ]
+            ),
+            vec!["/capa-1.jpg", "/capa-2.jpg", "/capa-3.jpg"]
+        );
+    }
+
+    #[test]
+    fn json_ld_extrai_titulo_descricao_e_miniatura() {
+        let html = r#"
+            <script type="application/ld+json">
+            {
+              "@context": "https://schema.org",
+              "@type": "VideoObject",
+              "name": "Vídeo de teste",
+              "description": "Descrição do vídeo",
+              "thumbnailUrl": ["https://cdn.example.com/thumb.jpg"],
+              "author": {"@type": "Person", "name": "Autor"}
+            }
+            </script>
+        "#;
+        assert_eq!(
+            json_ld_values(html, &["name"]).first().map(String::as_str),
+            Some("Vídeo de teste")
+        );
+        assert_eq!(
+            json_ld_values(html, &["description"])
+                .first()
+                .map(String::as_str),
+            Some("Descrição do vídeo")
+        );
+        assert_eq!(
+            json_ld_values(html, &["thumbnailUrl", "image"])
+                .first()
+                .map(String::as_str),
+            Some("https://cdn.example.com/thumb.jpg")
+        );
+    }
+
+    #[test]
+    fn json_ld_preserva_todas_as_imagens_alternativas() {
+        let html = r#"<script type="application/ld+json">{
+            "@type":"VideoObject",
+            "thumbnailUrl":["/thumb-small.jpg", {"url":"/thumb-large.jpg"}]
+        }</script>"#;
+        assert_eq!(
+            json_ld_values(html, &["thumbnailUrl"]),
+            vec!["/thumb-small.jpg", "/thumb-large.jpg"]
+        );
+    }
+
+    #[test]
+    fn json_ld_ignora_json_invalido_e_script_comum() {
+        let html = concat!(
+            "<script type='application/json'>{\"name\":\"nao\"}</script>",
+            "<script type='application/ld+json'>{invalido}</script>"
+        );
+        assert!(json_ld_values(html, &["name"]).is_empty());
+    }
+
+    #[test]
+    fn microdata_le_nome_descricao_imagem_e_url_de_video() {
+        let html = r#"
+            <div itemscope itemtype="https://schema.org/VideoObject">
+              <span itemprop="name">Clipe &amp; teste</span>
+              <p itemprop="description">Descrição de microdata</p>
+              <img itemprop="thumbnailUrl" src="/thumb.webp">
+              <video itemprop="contentUrl" poster="/poster.jpg"></video>
+            </div>
+        "#;
+        assert_eq!(
+            microdata_values(html, &["name"])
+                .first()
+                .map(String::as_str),
+            Some("Clipe & teste")
+        );
+        assert_eq!(
+            microdata_values(html, &["description"])
+                .first()
+                .map(String::as_str),
+            Some("Descrição de microdata")
+        );
+        assert_eq!(
+            microdata_values(html, &["thumbnailUrl"])
+                .first()
+                .map(String::as_str),
+            Some("/thumb.webp")
+        );
+        assert_eq!(
+            microdata_values(html, &["contentUrl"])
+                .first()
+                .map(String::as_str),
+            Some("/poster.jpg")
+        );
+    }
+
+    #[test]
+    fn resolve_usa_semantica_url_para_query_e_caminho_relativo() {
+        assert_eq!(
+            resolve("https://site.example/a/b/page?old=1", "../cover.jpg"),
+            "https://site.example/a/cover.jpg"
+        );
+        assert_eq!(
+            resolve("https://site.example/a/b/page?old=1", "?new=2"),
+            "https://site.example/a/b/page?new=2"
+        );
+        assert_eq!(
+            resolve("https://site.example/a/b/page", "//cdn.example/image.png"),
+            "https://cdn.example/image.png"
+        );
     }
 
     #[test]

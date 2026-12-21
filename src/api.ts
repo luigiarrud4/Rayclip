@@ -68,6 +68,12 @@ export const setSettingsPageOpen = (open: boolean) =>
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });
 export const openUrl = (url: string) => invoke<void>("open_url", { url });
 export type YoutubeToolStatus = { ytDlp: boolean; deno: boolean; ffmpeg: boolean; winget: boolean; toolsDir: string };
+export type YoutubeFormatSize = { bytes: number; approximate: boolean };
+export type YoutubeMediaSizes = {
+  video: Record<string, YoutubeFormatSize>;
+  audio: YoutubeFormatSize | null;
+  duration: number | null;
+};
 export type YoutubeProgress = {
   percent: number | null;
   downloaded: number;
@@ -81,6 +87,9 @@ export const youtubeDefaultFolder = () => invoke<string>("youtube_default_folder
 export const youtubeInstallTools = (includeFfmpeg: boolean) =>
   invoke<YoutubeToolStatus>("youtube_install_tools", { includeFfmpeg });
 export const youtubePickFolder = () => invoke<string | null>("youtube_pick_folder");
+export const youtubeProbeSizes = (url: string) =>
+  invoke<YoutubeMediaSizes | null>("youtube_probe_sizes", { url });
+export const youtubeCancelProbe = () => invoke<void>("youtube_cancel_probe");
 export const youtubeDownload = (url: string, mode: string, quality: string, folder: string) =>
   invoke<string>("youtube_download", { url, mode, quality, folder });
 export const youtubeCancelDownload = () => invoke<boolean>("youtube_cancel_download");
@@ -100,6 +109,7 @@ export const systemStatus = (force = false) =>
     elevated: boolean;
     exe: string;
     winTransparency?: boolean;
+    backdropAvailable?: boolean;
     encrypted?: boolean;
     degraded?: boolean;
     dbPath?: string;

@@ -9,6 +9,7 @@ import {
   BACKGROUNDS,
   THEMES,
   applyTheme,
+  setOsBackdropAvailable,
   setOsTransparency,
 } from "../lib/theme";
 import { LANGUAGES, type Lang, type T } from "../lib/i18n";
@@ -186,6 +187,7 @@ export function SettingsPage({
     elevated: boolean;
     exe: string;
     winTransparency?: boolean;
+    backdropAvailable?: boolean;
     encrypted?: boolean;
     degraded?: boolean;
     keyError?: string | null;
@@ -340,7 +342,10 @@ export function SettingsPage({
       setCfg(settings);
       setExcludedAppsDraft((settings.excludedApps ?? []).join("\n"));
     });
-    void api.systemStatus().then(setSys);
+    void api.systemStatus().then((status) => {
+      setOsBackdropAvailable(status.backdropAvailable !== false);
+      setSys(status);
+    });
   }, []);
 
   // O aviso nunca sumia sozinho: "Settings saved" ficava por cima do painel
@@ -434,6 +439,7 @@ export function SettingsPage({
         pedeStatus.current = false;
         const status = await api.systemStatus(true);
         if (seq !== saveSeq.current) return;
+        setOsBackdropAvailable(status.backdropAvailable !== false);
         setSys(status);
       }
       if (pedeExplorer.current) {
@@ -494,7 +500,9 @@ export function SettingsPage({
     try {
       await api.restartExplorer();
       setRestartPrompt(false);
-      setSys(await api.systemStatus(true));
+      const status = await api.systemStatus(true);
+      setOsBackdropAvailable(status.backdropAvailable !== false);
+      setSys(status);
       const msg = t("Explorer restarted; Win+V setting applied");
       setToast({ text: msg, kind: "ok" });
       onSaved(msg);
@@ -691,14 +699,20 @@ export function SettingsPage({
                 <div className="custom-theme-layout">
                   <div className="custom-theme-controls">
                     <label className="field-title" htmlFor="custom-theme-target">{t("Interface part")}</label>
-                    <select id="custom-theme-target" className="custom-theme-select" value={customTarget} onPointerDown={() => void api.setColorPickerOpen(true)} onChange={(e) => { setCustomTarget(e.target.value as typeof customTarget); window.setTimeout(() => void api.setColorPickerOpen(false), 350); }} onBlur={() => window.setTimeout(() => void api.setColorPickerOpen(false), 350)}>
-                      <option value="background">{t("Window background")}</option>
-                      <option value="panel">{t("Panels and cards")}</option>
-                      <option value="text">{t("Text")}</option>
-                      <option value="accent">{t("Accent and selection")}</option>
-                      <option value="menu">{t("Action menu")}</option>
-                      <option value="border">{t("Borders and separators")}</option>
-                    </select>
+                    <Dropdown<typeof customTarget>
+                      id="custom-theme-target"
+                      value={customTarget}
+                      width="100%"
+                      options={[
+                        { value: "background", label: t("Window background") },
+                        { value: "panel", label: t("Panels and cards") },
+                        { value: "text", label: t("Text") },
+                        { value: "accent", label: t("Accent and selection") },
+                        { value: "menu", label: t("Action menu") },
+                        { value: "border", label: t("Borders and separators") },
+                      ]}
+                      onChange={setCustomTarget}
+                    />
                     <div className="custom-theme-color-row">
                       <label className="accent-picker" title={t("Choose a custom colour")}>
                         <input type="color" value={({ background: cfg.bgColor || "#0a0a0c", panel: cfg.panelColor || "#17191f", text: cfg.textColor || "#ffffff", accent: cfg.accent.slice(-7), menu: cfg.menuColor.slice(-7) || "#20232a", border: cfg.borderColor || "#707784" })[customTarget]} onPointerDown={openColorPicker} onChange={(e) => {
@@ -895,8 +909,10 @@ export function SettingsPage({
                         try {
                           await api.setWindowsTransparency(true);
                           setOsTransparency(true);
+                          const status = await api.systemStatus(true);
+                          setOsBackdropAvailable(status.backdropAvailable !== false);
+                          setSys(status);
                           applyTheme(cfg);
-                          setSys(await api.systemStatus(true));
                           setToast({ text: t("Windows transparency enabled"), kind: "ok" });
                         } catch (e) {
                           setToast({ text: String(e), kind: "err" });
@@ -905,6 +921,11 @@ export function SettingsPage({
                     >
                       {t("Enable it")}
                     </button>
+                  </div>
+                )}
+                {cfg.translucent && sys?.winTransparency && sys.backdropAvailable === false && (
+                  <div className="hint-warn">
+                    {t("The graphics compositor did not confirm a backdrop. Rayclip is using a solid background for readability.")}
                   </div>
                 )}
               </div>
@@ -1154,7 +1175,10 @@ export function SettingsPage({
                     .compactDb()
                     .then((r) => {
                       setCompacting(false);
-                      void api.systemStatus(true).then(setSys);
+                      void api.systemStatus(true).then((status) => {
+                        setOsBackdropAvailable(status.backdropAvailable !== false);
+                        setSys(status);
+                      });
                       onSaved(
                         t("Database compacted — {a} to {b}", {
                           a: formatBytes(r.before),

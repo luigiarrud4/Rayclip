@@ -7,15 +7,19 @@ const openMenus = new Set<() => void>();
 
 /** Dropdown próprio (o <select> nativo abre um popup branco ilegível no WebView2). */
 export function Dropdown<T extends string | number = number>({
+  id,
   value,
   options,
   onChange,
   width = 132,
+  disabled = false,
 }: {
+  id?: string;
   value: T;
   options: Option<T>[];
   onChange: (value: T) => void;
-  width?: number;
+  width?: number | string;
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -37,7 +41,11 @@ export function Dropdown<T extends string | number = number>({
   // fechamento e liberava o teclado da App com outro menu ainda aberto.
   const closeSelf = useRef(() => setOpen(false));
   useEffect(() => {
-    if (!open) {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
+
+  useEffect(() => {
+    if (!open || disabled) {
       document.body.dataset.menu = openMenus.size > 0 ? "1" : "";
       return;
     }
@@ -75,17 +83,21 @@ export function Dropdown<T extends string | number = number>({
       window.removeEventListener("keydown", onKey, true);
       document.body.dataset.menu = openMenus.size > 0 ? "1" : "";
     };
-  }, [open, active, options, onChange, value]);
+  }, [open, disabled, active, options, onChange, value]);
 
   return (
     <div className="dropdown" ref={root} style={{ width }}>
       <button
+        id={id}
         type="button"
         className="dropdown-btn"
         data-open={open}
         aria-haspopup="listbox"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) setOpen((v) => !v);
+        }}
       >
         <span>{current?.label}</span>
         <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden>

@@ -16,7 +16,7 @@ import { groupEntries, matchedOnlyInOcr, mediaUrl, youtubeEmbed, youtubeId } fro
 import { DEFAULT_IN_APP_KEYS } from "./lib/types";
 import { keycaps, matchAccel, matchAccelLoose } from "./lib/keys";
 import { colorFormats } from "./lib/color";
-import { applyTheme, setOsTransparency } from "./lib/theme";
+import { applyTheme, setOsBackdropAvailable, setOsTransparency } from "./lib/theme";
 import {
   BulletsIcon,
   CopyIcon,
@@ -65,6 +65,7 @@ function recentWhenLabel(min: number, t: (s: string, v?: Record<string, string |
 
 export default function App() {
   const suspendedMedia = useRef<Set<HTMLMediaElement>>(new Set());
+  const [appMinimized, setAppMinimized] = useState(false);
   const [refreshGate] = useState(createRefreshGate);
   const pendingRefresh = useRef<number | null>(null);
   const refreshOnRestore = useRef<(() => void) | null>(null);
@@ -89,6 +90,7 @@ export default function App() {
     document.addEventListener("play", onPlay, true);
     void listen<boolean>("app:minimized", (event) => {
       const minimized = event.payload;
+      setAppMinimized(minimized);
       document.documentElement.classList.toggle("app-minimized", minimized);
       if (minimized) {
         // Se já havia uma atualização agendada, transforme-a em uma única
@@ -383,6 +385,18 @@ export default function App() {
       listen<{ enabled: boolean }>("system:transparency", (e) => {
         setOsTransparency(e.payload.enabled);
         void api.getSettings().then(setCfg);
+        if (e.payload.enabled) {
+          void api.systemStatus(true).then((status) => {
+            setOsBackdropAvailable(status.backdropAvailable !== false);
+          });
+        }
+      }),
+      listen<{ available: boolean }>("system:backdrop", (e) => {
+        setOsBackdropAvailable(e.payload.available);
+        void api.getSettings().then((settings) => {
+          setCfg(settings);
+          applyTheme(settings);
+        });
       }),
     ];
     focusSearch();
@@ -400,6 +414,7 @@ export default function App() {
     void api.systemStatus().then((s) => {
       if (!alive) return;
       setOsTransparency(s.winTransparency !== false);
+      setOsBackdropAvailable(s.backdropAvailable !== false);
       applyTheme(cfg);
     });
     return () => {
@@ -1743,6 +1758,7 @@ export default function App() {
           zoomArmed={zoomArmed}
           onZoomArmedChange={setZoomArmed}
           suspendMedia={!!viewerEntry || saveDialogOpen || saveManyOpen || youtubeDownloadOpen}
+          minimized={appMinimized}
           onOpenImage={(e) => {
             setZoomArmed(false);
             setViewerEntry(e);

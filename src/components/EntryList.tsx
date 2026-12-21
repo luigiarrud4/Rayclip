@@ -267,7 +267,9 @@ function thumbSrc(entry: Entry): string | null {
   // Sempre a miniatura: o backend gera (e guarda) uma quando a entrada não tem.
   // Antes a lista pedia a imagem inteira — 348 MB em 1.305 linhas.
   if (entry.kind === "image" && entry.hasImage) {
-    return mediaUrl("thumb", entry.id, entry.createdAt);
+    // `ready` muda quando a miniatura é persistida em background. Isso força
+    // uma nova URL sem alterar `createdAt` (e sem mover o item no histórico).
+    return `${mediaUrl("thumb", entry.id, entry.createdAt)}&ready=${entry.hasThumb ? 1 : 0}`;
   }
   if (entry.hasThumb) return mediaUrl("thumb", entry.id, entry.createdAt);
   return null;

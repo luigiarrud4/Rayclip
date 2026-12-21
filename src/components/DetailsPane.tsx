@@ -53,6 +53,7 @@ export function DetailsPane({
   zoomArmed = false,
   onZoomArmedChange,
   suspendMedia = false,
+  minimized = false,
   t,
 }: {
   entry: Entry | null;
@@ -65,6 +66,8 @@ export function DetailsPane({
   onZoomArmedChange?: (armed: boolean) => void;
   /** Suspende players/imagens do painel enquanto o visualizador está aberto. */
   suspendMedia?: boolean;
+  /** Evita decodificar GIFs animados enquanto a janela está minimizada. */
+  minimized?: boolean;
   t: T;
 }) {
   // A lista carrega só os primeiros 16 KB de cada texto (peso do IPC); aqui
@@ -312,7 +315,7 @@ export function DetailsPane({
 
   return (
     <aside className="details">
-      {!suspendMedia && entry.kind === "image" && entry.hasImage && (
+      {!suspendMedia && !(minimized && entry.gif) && entry.kind === "image" && entry.hasImage && (
         <div
           className="preview preview-zoomable"
           title={t("Click the image to zoom")}
@@ -411,7 +414,7 @@ export function DetailsPane({
               />
               <span className="media-hint">{t("Muted by default")}</span>
             </div>
-          ) : cover && coverOk && !suspendMedia ? (
+          ) : cover && coverOk && !suspendMedia && !(minimized && entry.link?.coverGif) ? (
             entry.link?.coverVideo ? (
               // Página de GIF que entrega o loop em mp4/webm: **player de
               // verdade**, igual aos vídeos copiados — com controles, mudo por

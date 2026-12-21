@@ -216,7 +216,7 @@ export function SaveManyDialog({
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && !document.body.dataset.menu && onClose()}>
       <div className="save-many" role="dialog" aria-label={t("Save selected items")}>
         <div className="sm-head">
           <div className="sm-title">{t("Save {n} items", { n: entries.length })}</div>

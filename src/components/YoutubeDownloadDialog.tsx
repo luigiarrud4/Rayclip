@@ -3,6 +3,45 @@ import { listen } from "@tauri-apps/api/event";
 import * as api from "../api";
 import type { T } from "../lib/i18n";
 import { FileIcon } from "../lib/icons";
+import { Dropdown } from "./Dropdown";
+import { mergeYoutubeProgress } from "../lib/youtube-progress";
+
+const SUPPORTED_DOMAINS = [
+  "youtube.com",
+  "youtu.be",
+  "instagram.com",
+  "twitter.com",
+  "x.com",
+  "tiktok.com",
+  "facebook.com",
+  "fb.watch",
+  "reddit.com",
+  "redd.it",
+  "twitch.tv",
+  "vimeo.com",
+  "dailymotion.com",
+  "soundcloud.com",
+  "streamable.com",
+  "pinterest.com",
+  "pin.it",
+];
+
+function isSupportedMediaUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.username || parsed.password || parsed.port) return false;
+    const host = parsed.hostname.toLowerCase();
+    return SUPPORTED_DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  } catch {
+    return false;
+  }
+}
+
+function formatSizeSuffix(info?: api.YoutubeFormatSize | null): string {
+  if (!info || !Number.isFinite(info.bytes) || info.bytes <= 0) return "";
+  return ` · ${info.approximate ? "~" : ""}${formatBytes(info.bytes)}`;
+}
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -28,6 +67,8 @@ export function YoutubeDownloadDialog({
   const [quality, setQuality] = useState("best");
   const [folder, setFolder] = useState("");
   const [tools, setTools] = useState<api.YoutubeToolStatus | null>(null);
+  const [sizes, setSizes] = useState<api.YoutubeMediaSizes | null>(null);
+  const [probingSizes, setProbingSizes] = useState(false);
   const [progress, setProgress] = useState<api.YoutubeProgress | null>(null);
   const [phaseTick, setPhaseTick] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -53,24 +94,7 @@ export function YoutubeDownloadDialog({
       })
       .catch((e) => { if (active) setError(e instanceof Error ? e.message : String(e)); });
     void listen<api.YoutubeProgress>("youtube:progress", (event) => {
-      if (active) setProgress((previous) => {
-        const next = event.payload;
-        if (!previous || next.state === "finished" || next.state === "error" || next.state === "cancelled") return next;
-        // O observador de disco e o hook do yt-dlp são fontes complementares.
-        // Não deixe uma atualização de uma fonte zerar os bytes/tamanho da outra.
-        return {
-          ...previous,
-          ...next,
-          downloaded: Math.max(previous.downloaded, next.downloaded),
-          total: next.total > 0 ? next.total : previous.total,
-          // O percentual do yt-dlp pode ficar congelado no último bloco de
-          // rede enquanto o arquivo parcial continua sendo gravado. Nessa
-          // fase, use os bytes observados no disco contra o total estimado.
-          percent: next.state === "writing_file" ? null : next.percent ?? previous.percent,
-          speed: next.speed || previous.speed,
-          eta: next.eta || previous.eta,
-        };
-      });
+      if (active) setProgress((previous) => mergeYoutubeProgress(previous, event.payload));
     }).then((stop) => {
       if (active) unlisten = stop;
       else stop();
@@ -80,8 +104,37 @@ export function YoutubeDownloadDialog({
     return () => {
       active = false;
       unlisten?.();
+      void api.youtubeCancelProbe().catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    const trimmed = url.trim();
+    setSizes(null);
+    if (busy || installing || !tools?.ytDlp || !tools?.deno || !isSupportedMediaUrl(trimmed)) {
+      setProbingSizes(false);
+      void api.youtubeCancelProbe().catch(() => {});
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setProbingSizes(true);
+      void api.youtubeProbeSizes(trimmed)
+        .then((result) => {
+          if (active) setSizes(result);
+        })
+        .catch(() => {
+          if (active) setSizes(null);
+        })
+        .finally(() => {
+          if (active) setProbingSizes(false);
+        });
+    }, 450);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [url, tools?.ytDlp, tools?.deno, busy, installing]);
 
   const chooseFolder = async () => {
     try {
@@ -147,10 +200,10 @@ export function YoutubeDownloadDialog({
     }
   };
 
-  const pct = progress?.state !== "writing_file" && progress?.percent != null
+  const pct = progress?.percent != null
     ? Math.max(0, Math.min(100, progress.percent))
     : progress && progress.total > 0
-      ? Math.max(0, Math.min(100, (progress.downloaded / progress.total) * 100))
+      ? Math.max(0, Math.min(99.5, (progress.downloaded / progress.total) * 100))
       : null;
   const bytesLabel = progress
     ? progress.total > 0
@@ -189,7 +242,7 @@ export function YoutubeDownloadDialog({
                   : installing ? t("Installing dependencies…") : busy ? t("Downloading…") : t("Ready");
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && !installing && onClose()}>
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && !installing && !document.body.dataset.menu && onClose()}>
       <div className="yt-dialog" role="dialog" aria-label={t("Download from supported sites")}>
         <div className="yt-head">
           <span className="yt-glyph"><FileIcon size={17} /></span>
@@ -204,21 +257,41 @@ export function YoutubeDownloadDialog({
 
         <div className="yt-options">
           <div className="yt-field">
-            <label className="yt-label">{t("Download as")}</label>
-            <select className="yt-select" value={mode} onChange={(e) => setMode(e.target.value as "video" | "audio")} disabled={busy}>
-              <option value="video">{t("Video (MP4 when possible)")}</option>
-              <option value="audio">{t("Audio (MP3)")}</option>
-            </select>
+            <div className="yt-label-row">
+              <label className="yt-label" htmlFor="yt-mode">{t("Download as")}</label>
+              {mode === "audio" && probingSizes && <span className="yt-size-hint">{t("Calculating sizes…")}</span>}
+            </div>
+            <Dropdown<"video" | "audio">
+              id="yt-mode"
+              value={mode}
+              width="100%"
+              disabled={busy}
+              options={[
+                { value: "video", label: t("Video (MP4 when possible)") },
+                { value: "audio", label: `${t("Audio (MP3)")}${formatSizeSuffix(sizes?.audio)}` },
+              ]}
+              onChange={setMode}
+            />
           </div>
           {mode === "video" && <div className="yt-field">
-            <label className="yt-label">{t("Maximum resolution")}</label>
-            <select className="yt-select" value={quality} onChange={(e) => setQuality(e.target.value)} disabled={busy}>
-              <option value="best">{t("Best available")}</option>
-              <option value="1080">1080p</option>
-              <option value="720">720p</option>
-              <option value="480">480p</option>
-              <option value="360">360p</option>
-            </select>
+            <div className="yt-label-row">
+              <label className="yt-label" htmlFor="yt-quality">{t("Maximum resolution")}</label>
+              {probingSizes && <span className="yt-size-hint">{t("Calculating sizes…")}</span>}
+            </div>
+            <Dropdown<string>
+              id="yt-quality"
+              value={quality}
+              width="100%"
+              disabled={busy}
+              options={[
+                { value: "best", label: `${t("Best available")}${formatSizeSuffix(sizes?.video.best)}` },
+                { value: "1080", label: `1080p${formatSizeSuffix(sizes?.video["1080"])}` },
+                { value: "720", label: `720p${formatSizeSuffix(sizes?.video["720"])}` },
+                { value: "480", label: `480p${formatSizeSuffix(sizes?.video["480"])}` },
+                { value: "360", label: `360p${formatSizeSuffix(sizes?.video["360"])}` },
+              ]}
+              onChange={setQuality}
+            />
           </div>}
         </div>
 

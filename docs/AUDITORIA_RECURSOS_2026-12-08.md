@@ -194,3 +194,290 @@ repetidas. Comparar início/fim após estabilização e investigar somente tend�
 reprodutíveis. O teste manual do modo suspenso foi concluído pelo usuário; a
 classificação do aumento de memória/GPU pós-estresse permanece em aberto. O
 Rayclip permanece aberto para eventual rodada adicional.
+
+## Compatibilidade de transparência e responsividade — 21/12/2026
+
+### Transparência entre versões do Windows
+
+- O caminho moderno usa `DWMWA_SYSTEMBACKDROP_TYPE` (atributo 38), cujo suporte
+  começa no Windows 11 build 22621. Windows 10 e Windows 11 21H2 não possuem esse
+  atributo; `DwmGetWindowAttribute` retorna falha e `backdrop_tipo()` devolve `-1`.
+- O fallback anterior chamava `SetWindowCompositionAttribute` com
+  `ACCENT_ENABLE_ACRYLICBLURBEHIND`, mas descartava o BOOL de retorno e não
+  tentava outro efeito se o estado Acrylic fosse recusado.
+- `set_accent()` agora verifica o retorno da API. O fallback tenta Acrylic e,
+  se não for aceito, tenta `ACCENT_ENABLE_BLURBEHIND`. O tint do Acrylic continua
+  acompanhando o tema claro/escuro.
+- Quando o DWM aceita o backdrop moderno, o accent policy legado é desligado para
+  impedir que dois efeitos se acumulem. O mesmo tratamento foi aplicado ao
+  caminho de recuperação depois de suspensão/troca de GPU.
+- O watchdog agora também chama a recuperação quando a consulta retorna `-1`;
+  isso cobre sistemas sem o atributo 38. A leitura do registro de transparência
+  passou a ser reutilizada no mesmo ciclo do watchdog, evitando um segundo
+  processo `reg.exe` desnecessário a cada 30 segundos.
+- O teste de execução mostrou que `show()`/reaplicação de estilos pode devolver o
+  atributo ao estado `AUTO` (0). `show_window()` agora consulta o backdrop depois
+  de exibir a janela e só reaplica se o tipo não for 3. O estado de transparência
+  do Windows é mantido em `AtomicBool`, atualizado pelo setup e pelo watchdog;
+  assim a thread da janela não precisa consultar o registro.
+- O caminho inicial `--open` também faz a conferência após `show()`.
+- O mecanismo legado é uma API de compatibilidade exportada por `user32.dll` e
+  marcada pela Microsoft como não recomendada para novas implementações. Ela é
+  mantida apenas como fallback porque o backdrop DWM moderno não existe em
+  versões anteriores do Windows 11.
+
+### Responsividade e mídia
+
+- Vídeos e áudios já eram pausados ao minimizar. GIFs renderizados em `<img>` não
+  respondem a `HTMLMediaElement.pause()` nem ao `animation-play-state` do CSS e
+  continuavam decodificando quadros em segundo plano.
+- O App agora propaga o estado real de minimização ao `DetailsPane`; as prévias
+  GIF (tanto de entradas de imagem quanto capas de links) são desmontadas enquanto
+  a janela está minimizada e montadas novamente ao restaurar. O restante do DOM,
+  seleção e rolagem permanece montado; o ciclo de vida de vídeo/áudio continua
+  usando o mecanismo existente de pausa/retomada.
+- A inspeção confirmou que captura, OCR, miniaturas e metadados usam workers e
+  filas dedicados. A criação de WebView2 auxiliar ainda ocorre na thread principal
+  por exigência do framework, mas só é solicitada com a janela principal oculta,
+  com espera limitada a 10 segundos e cancelamento do pedido em timeout.
+- O arrasto OLE executa `DoDragDrop` no thread principal, conforme exigido pelo
+  Windows; esse loop modal permanece ativo enquanto o usuário arrasta. Não foi
+  alterado porque é parte do protocolo de arrasto e não representa trabalho de
+  fundo em repouso.
+
+### Validação desta rodada
+
+- Windows do host: Windows 11 Pro, versão 10.0.28000 (o teste local exercita o
+  caminho moderno do DWM; não comprova por si só o fallback em Windows 10).
+- `cargo check --manifest-path src-tauri/Cargo.toml`: aprovado.
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib`: **135/135** aprovados.
+- `rustfmt --edition 2021 --check src-tauri/src/lib.rs src-tauri/src/win32.rs`:
+  aprovado para os dois arquivos alterados; a verificação global ainda aponta
+  diferenças preexistentes em `build.rs` e `youtube.rs`.
+- `npm test`: **10/10** aprovados.
+- `npm run build`: TypeScript/Vite aprovados (46 módulos).
+- `git diff --check`: aprovado. O `cargo fmt --all -- --check` global ainda aponta
+  diferenças de formatação preexistentes em `build.rs` e `youtube.rs`; somente
+  `win32.rs` foi formatado nesta rodada para não reformatar trabalho alheio.
+- Build Release Tauri isolada, sem bundle, concluída em
+  `src-tauri/target/transparency-compat-20261221/release/rayclip.exe`.
+- Smoke test da Release isolada: PID **24744**, `Responding=True`; consulta real
+  ao HWND retornou `DWMWA_SYSTEMBACKDROP_TYPE=3` depois da abertura, com a
+  preferência de transparência do Rayclip e os efeitos do Windows ativados. A
+  instância foi deixada aberta.
+- As VMs disponíveis neste host são Windows 11; não há VM Windows 10 ou Windows
+  11 21H2 para comprovar visualmente o fallback legado. O caminho legado compila,
+  mas ainda precisa de validação funcional nessas versões antes de afirmar
+  compatibilidade empírica em todos os builds.
+
+## Compatibilidade ampliada de cartões de links — 21/12/2026
+
+- **Objetivo:** fazer mais sites entregarem título, descrição, favicon e capa no
+  Rayclip sem manter uma lista frágil de domínios específicos.
+- **Metadados HTML:** a leitura agora compara o nome completo da propriedade e
+  aceita `property`, `name` e `itemprop`, independentemente da ordem dos atributos.
+  Isso evita confundir `og:image:width` com `og:image` e reconhece variantes de
+  Twitter Cards (`twitter:image:src`) e Microdata em elementos comuns, não apenas
+  em `<meta>` (`src`, `href`, `content`, `poster`, `datetime` e texto).
+- **Várias capas:** são consideradas as múltiplas declarações `og:image`,
+  `og:image:url`, `og:image:secure_url`, Twitter Cards e imagens declaradas por
+  Schema.org. URLs de vídeo incluem `og:video` e `twitter:player:stream`; o fluxo
+  mantém a prioridade do vídeo quando a imagem declarada é animada.
+- **Schema.org / JSON-LD:** páginas com `application/ld+json` podem fornecer
+  `headline`/`name`, `description`, `image` e `thumbnailUrl`, inclusive arrays
+  com várias capas e objetos com `url`/`contentUrl`, mesmo quando não publicam os
+  campos equivalentes do Open Graph. JSON inválido e scripts JSON comuns são ignorados.
+- **oEmbed:** quando falta título ou miniatura, o Rayclip procura um endpoint
+  `rel=alternate` + `type=*json*oembed` declarado pelo site. Se responder JSON,
+  aproveita `title`, `provider_name`, `description` e `thumbnail_url`. Sites que
+  já entregam título e imagem não recebem essa requisição extra.
+- **Segurança e recursos:** o endpoint oEmbed e as capas passam pela mesma
+  validação de URL pública, resolução DNS e validação de cada redirecionamento já
+  usada no restante do buscador. A resposta oEmbed tem limite de 256 KB. Não há
+  execução de scripts de terceiros nem injeção do HTML de embed na interface.
+- **Cache:** `FETCH_VERSION` foi elevado de 7 para 8 para permitir uma nova
+  tentativa em entradas antigas que já tinham sido marcadas como processadas.
+- **Testes adicionados:** metadados em ordem variável e com nomes exatos,
+  múltiplas imagens, JSON-LD válido/inválido e descoberta/leitura dos campos
+  padronizados do oEmbed.
+- **Redirects e URLs relativas:** o HTML é associado à URL final retornada pelo
+  cliente HTTP, e `Url::join` resolve caminhos relativos, `//host`, `../` e
+  parâmetros sem reconstruir a origem manualmente. Leituras de resposta agora
+  detectam também quando o corpo ultrapassa o limite, em vez de aceitar um
+  documento truncado como se estivesse completo.
+- **Validação:** suíte Rust **147/147** na validação integrada; `cargo check`, `npm test`
+  (**14/14**), `npm run build` e `git diff --check` aprovados. A validação final
+  integrada está registrada abaixo.
+- **Limites:** isso amplia a compatibilidade genérica, mas não contorna login,
+  conteúdo privado, bloqueios anti-bot ou páginas cujo conteúdo só existe após
+  interação. A extração via WebView2 já existente continua como fallback sob
+  demanda. Não foram fornecidas URLs de sites específicos para um teste E2E real
+  nesta rodada.
+
+## Barra de progresso do downloader — 21/12/2026
+
+- **Causa:** a interface recebia eventos alternados de duas fontes: o hook do
+  yt-dlp (bytes recebidos pela rede) e o watcher de arquivos `.part` (bytes já
+  gravados). Cada evento também podia trazer totais diferentes; a interface
+  trocava a fórmula do percentual conforme o estado `downloading`/
+  `writing_file`, causando saltos e sensação de reinício da barra.
+- **Correção:** o diálogo agora combina as duas fontes numa única porcentagem
+  monotônica: considera o maior percentual conhecido, conserva o maior número
+  de bytes e o último total válido. Uma atualização de disco não apaga o
+  percentual fornecido pelo yt-dlp. O indicador só fica indeterminado enquanto
+  ainda não há percentual nem total utilizável.
+- **Estabilidade visual:** a largura usa transição curta e suave; removido o
+  brilho animado que se deslocava continuamente dentro da parte preenchida.
+  A barra não chega a 100% antes do evento de conclusão, evitando declarar
+  finalização prematura durante a mesclagem/conversão.
+- **Validação:** `npm test`, `npm run build` e `git diff --check` aprovados.
+
+## Transparência, ciclo de vida e pilha de renderização — 21/12/2026
+
+- **Comparação dos builds:** a máquina de teste reporta `DisplayVersion=26H1`,
+  build `28000.3784`. A documentação da Microsoft identifica 26H1 como uma
+  versão de plataforma para silício específico, não como uma atualização de
+  recursos linear posterior à 25H2; 26H2 usa a linha `26300`. O número maior de
+  build de 26H1 não significa que tenha mais recursos que 26H2. Fontes:
+  [Windows 11 release information](https://learn.microsoft.com/windows/release-health/windows11-release-information)
+  e [Windows Insider Flight Hub](https://learn.microsoft.com/windows-insider/flight-hub/).
+- **DWM:** `DWMWA_SYSTEMBACKDROP_TYPE` (atributo 38) é suportado desde Windows 11
+  build 22621. Portanto, 26H1/28000 e 26H2/26300 atendem ao requisito documentado;
+  a diferença de transparência entre as máquinas não deve ser atribuída apenas
+  ao rótulo 26H1/26H2. Devem ser comparados HRESULT, valor efetivo consultado,
+  compositor, runtime WebView2, driver, configuração de transparência e ciclo de
+  vida da janela. Fonte: [DWMWINDOWATTRIBUTE / DWM_SYSTEMBACKDROP_TYPE](https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute).
+- **Diagnóstico interno:** cada aplicação/recovery registra versão/build via
+  `RtlGetVersion`, estado de composição DWM, backdrop solicitado, HRESULT de
+  `DwmSetWindowAttribute`, HRESULT/valor de `DwmGetWindowAttribute`, modo escuro,
+  aceitação do fallback legado e resultado efetivo. O watchdog também registra
+  consultas não confirmadas e falhas de recuperação. Uma coleta única de GPU,
+  versão do driver e runtime WebView2 é feita em worker PowerShell com timeout de
+  4 s; ela não participa da abertura da janela.
+- **Confirmação local:** no teste desta máquina, o DWM respondeu `S_OK`, consulta
+  retornou tipo `3` (`DWMSBT_TRANSIENTWINDOW`), composição estava habilitada e o
+  fallback legado não foi necessário. O registro `EnableTransparency=1`; GPU
+  principal `NVIDIA GeForce RTX 5070 Ti`, driver `32.0.16.2147` (também detectado
+  `Virtual Display Driver 11.30.4.434`); WebView2 Runtime `159.0.4402.72`. O
+  smoke test do executável release ficou `Responding=True`, com ~52,8 MiB de
+  working set, 26,3 MiB privados, 43 threads e 414 handles. O Registro também devolveu um `ProductName` contraditório
+  (`Windows 10 Pro`), por isso o build/release foram usados como referência.
+- **Ciclo de vida/fallback:** backdrop é reaplicado quando DWM ou tema do Windows
+  notificam alteração e após a reafirmação de estilos. O resultado efetivo é
+  comunicado à interface; se DWM e fallback legado não confirmarem o efeito, o
+  CSS usa fundo sólido e a página de configurações explica o fallback. O caminho
+  `SetWindowCompositionAttribute` Acrylic/blur para Windows 10 foi preservado;
+  não houve VM Windows 10 disponível para novo teste visual nesta rodada.
+- **Miniaturas:** a rota de protocolo já usa `register_asynchronous_uri_scheme_protocol`
+  e `spawn_blocking`; a decodificação não ocorre na thread de UI. A geração de
+  miniaturas de imagens ausentes agora passa pela fila limitada de thumbnails,
+  em vez de ser repetida no pedido HTTP. Ao persistir a miniatura, `hasThumb`
+  altera o parâmetro `ready` da URL, forçando novo pedido sem alterar `created_at`
+  nem a ordenação do histórico.
+- **Filas e cancelamento:** o semáforo global de dois trabalhos pesados usa
+  `Condvar` em vez de polling de 150 ms e não descarta OCR, links ou miniaturas
+  apenas porque uma vaga demorou mais que 20/30 s. O worker revalida OCR ligado e
+  prévias de links/offline antes de executar trabalho pendente. A fila de captura
+  do clipboard agora é limitada a 6 snapshots e 96 MiB; em pressão extrema remove
+  os snapshots mais antigos, preserva os mais recentes e registra a perda, em
+  vez de reter memória sem limite. A fila de miniaturas é limitada a 256 IDs.
+- **Observação de dados do teste:** um primeiro arranque de debug, antes de aplicar
+  o identificador de teste isolado, abriu o perfil normal e executou a migração
+  idempotente já existente de 254 links com imagens para arquivos cifrados. A
+  migração confirma a gravação antes da limpeza da fonte; nenhuma entrada foi
+  removida. Esse arranque também atualizou temporariamente as tarefas de
+  inicialização para `target/debug`; as duas tarefas e o valor `Run` foram
+  restaurados para `target/release`. Os testes seguintes usaram
+  `com.rayclip.app.test`.
+
+## Downloader — validação funcional completa — 21/12/2026
+
+- **Causa adicional encontrada pela UI:** `yt-dlp --windows-filenames` pode
+  substituir caracteres inválidos do nome (por exemplo, `|` por `｜`) no arquivo
+  gravado, enquanto `after_move:filepath` ainda informa o caminho pré-sanitização.
+  A primeira execução pela interface concluiu a transferência, mas a validação
+  procurou o nome antigo e declarou erro.
+- **Correção consolidada:** o caminho informado continua sendo a primeira opção.
+  Se não existir, o Rayclip compara o nome reportado com a chave normalizada do
+  nome Windows (caracteres reservados ASCII e equivalentes fullwidth), em vez de
+  aceitar qualquer arquivo novo na pasta. Só considera arquivos de mídia novos,
+  regulares, não vazios e com tamanho estável em duas leituras separadas por
+  120 ms. Arquivos antigos, diretórios, temporários e candidatos com nome
+  divergente são recusados; se houver mais de uma correspondência, falha sem
+  adivinhar. O evento `finished`/100% só é emitido depois dessa validação.
+- **Teste real pela interface:** download público de *Big Buck Bunny* via
+  Dailymotion, seleção aproximada de 360p. A barra foi observada durante as fases
+  `downloading` e `writing_file`: percentual monotônico, sem retorno ao início;
+  permaneceu em 99,5% durante a finalização e só passou a 100% depois de o arquivo
+  existir e ser validado. Arquivo final: `36.297.634` bytes, duração FFprobe
+  `634,747330 s`, nenhum `.part` restante. O caminho foi recuperado após a
+  sanitização de nome do Windows.
+- **Testes de regressão:** testes JavaScript cobrem alternância rede/disco, totais
+  diferentes, estado indeterminado, teto de 99,5% e liberação terminal de 100%.
+  Testes Rust cobrem caminho inexistente/vazio, recuperação do nome sanitizado,
+  rejeição de um arquivo novo não relacionado e estabilidade do arquivo final.
+
+### Revalidação real complementar — 21/12/2026
+
+- Foi executado um download real com o `yt-dlp` instalado na máquina, usando o
+  mesmo template, `--windows-filenames`, `--progress-template`, Deno, FFmpeg e
+  seleção até 360p usados pelo Rayclip. O vídeo público de teste foi *Big Buck
+  Bunny* (`aqz-KE-bpKQ`).
+- A transferência produziu dois fluxos (vídeo e áudio), com eventos de progresso
+  separados; o log observou os dois ciclos de rede e a etapa de merge. O
+  `after_move:filepath` apontou para o arquivo final, sem `.part` remanescente.
+- `ffprobe` confirmou vídeo AV1 640×360, áudio AAC, duração **634,624 s** e tamanho
+  **46.364.938 bytes**. Duas leituras de tamanho separadas por 250 ms coincidiram;
+  o SHA-256 foi coletado para a amostra. Este teste valida o comportamento real
+  do yt-dlp/FFmpeg e a saída final; não foi confundido com uma nova medição visual
+  da barra dentro da janela.
+- A inspeção visual anterior pela interface WebView2 permanece registrada acima
+  (99,5% durante a finalização e 100% somente após validação). Nesta
+  revalidação complementar, a barra foi coberta novamente pelos testes
+  automatizados de monotonicidade, enquanto a transferência real foi observada
+  pelo log de progresso do yt-dlp.
+
+## Fechamento da rodada — 21/12/2026
+
+- **Builds e integridade:** `cargo test --lib` **147/147**, `cargo check`,
+  `npm test` **14/14**, `npm run build`, `npm run tauri -- build --no-bundle`
+  e `git diff --check` concluídos sem falha. `rustfmt` foi aplicado somente aos
+  arquivos Rust alterados; não houve formatação global.
+- **Limites de validação:** a transparência foi executada e consultada na máquina
+  26H1/build 28000, e o downloader foi testado pela interface WebView2. Não houve
+  acesso a uma máquina externa 26H2/build 26300 nem a uma VM Windows 10; portanto,
+  esses dois ambientes continuam pendentes de confirmação visual real.
+- **Publicação:** versão permaneceu `0.1.80`. Não houve `deploy.bat`, bundle de
+  instalador, commit, push, release ou reinício/substituição da instância de
+  produção. A compilação final isolada, após a correção adicional do nome, ficou
+  em `src-tauri/target/final-validation/release/rayclip.exe`; não foi iniciada
+  nem copiada sobre a instância aberta.
+
+## Busca do histórico — termos independentes — 21/12/2026
+
+- **Problema observado nos prints:** a busca exigia que o texto inteiro fosse
+  encontrado como uma única substring contínua. Assim, `github kitlugia` não
+  encontrava uma URL/título que contivesse os dois termos em ordem diferente ou
+  em campos distintos.
+- **Comportamento novo:** a consulta é dividida em termos por espaço; todos os
+  termos precisam existir, mas cada um pode aparecer em qualquer posição e em
+  qualquer campo pesquisável (título, texto, caminho, origem ou OCR). A busca
+  continua parcial por termo, sem diferenciar maiúsculas/minúsculas ou acentos.
+  Ex.: `kitlu github` encontra `https://github.com/.../KitLugia`.
+- **Relevância:** correspondência da frase completa na ordem digitada vem antes
+  de termos soltos; dentro disso, começo de campo/palavra tem prioridade sobre
+  ocorrência no meio. Correspondências que dependem de OCR continuam atrás das
+  correspondências visíveis. Fixados, filtros, paginação e recência em empates
+  permanecem preservados.
+- **Escopo:** a alteração está no filtro/ordenação Rust (`search.rs`); não faz
+  busca textual dentro do conteúdo binário de arquivos nem introduz fuzzy-match
+  por erros de digitação. O modelo é o AND de termos parciais e sem ordem do
+  Everything, aplicado aos campos do histórico do clipboard.
+- **Regressões adicionadas:** ordem invertida, prefixo parcial, termos em campos
+  diferentes, exigência de todos os termos, preferência da frase exata e
+  prioridade de resultados visíveis sobre resultados que dependem de OCR.
+- **Validação:** `cargo test --lib` **151/151**, `cargo check`, `npm test`
+  **14/14**, `npm run build`, `rustfmt --check src/search.rs`,
+  `npm run tauri -- build --no-bundle` e `git diff --check` concluídos. O build
+  Tauri foi isolado em diretório de validação e não foi iniciado nem copiado para
+  a instalação em uso; não houve reinício, `deploy.bat`, commit ou publicação.

@@ -151,6 +151,65 @@ pub fn windows_transparency() -> bool {
     }
 }
 
+/// GPU/driver e runtime WebView2 para diagnóstico de transparência. Executado
+/// uma vez em worker, com timeout curto: WMI/PowerShell nunca participa do
+/// caminho de criação ou resposta da janela.
+pub fn render_stack_info() -> Option<String> {
+    let script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$gpu = @(Get-CimInstance Win32_VideoController | Select-Object -First 4 | ForEach-Object { "$($_.Name) / $($_.DriverVersion)" })
+$wv = @(
+  'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\*',
+  'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\*',
+  'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\*'
+) | ForEach-Object { Get-ItemProperty $_ } | Where-Object { $_.name -like '*WebView2*' } | ForEach-Object { $_.pv } | Where-Object { $_ } | Sort-Object -Unique
+[pscustomobject]@{ GPU = ($gpu -join '; '); WebView2 = ($wv -join '; ') } | ConvertTo-Json -Compress
+"#;
+    let mut command = Command::new("powershell.exe");
+    hidden(&mut command)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    let output = child.wait_with_output().ok()?;
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!value.is_empty()).then(|| value.chars().take(2000).collect())
+}
+
+#[cfg(test)]
+mod render_stack_tests {
+    use super::render_stack_info;
+
+    #[test]
+    fn diagnostico_de_gpu_e_webview2_e_limitado_e_nao_obrigatorio() {
+        if let Some(info) = render_stack_info() {
+            assert!(info.len() <= 2000);
+            assert!(info.starts_with('{'));
+        }
+    }
+}
+
 /// Liga/desliga os efeitos de transparência do Windows (só HKCU, reversível).
 #[allow(dead_code)]
 pub fn set_windows_transparency(enable: bool) -> Result<(), String> {
