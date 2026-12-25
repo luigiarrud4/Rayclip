@@ -41,6 +41,29 @@ pub struct AppState {
     pub settings_page_open: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(test)]
+mod renderer_watchdog_tests {
+    use super::renderer_precisa_recuperacao;
+
+    #[test]
+    fn renderer_nao_e_recuperado_antes_da_carencia_inicial() {
+        assert!(!renderer_precisa_recuperacao(true, false, 19_999, 30_000));
+        assert!(!renderer_precisa_recuperacao(true, false, 20_000, 14_999));
+    }
+
+    #[test]
+    fn renderer_oculto_ou_minimizado_nao_dispara_reinicio() {
+        assert!(!renderer_precisa_recuperacao(false, false, 60_000, 60_000));
+        assert!(!renderer_precisa_recuperacao(true, true, 60_000, 60_000));
+    }
+
+    #[test]
+    fn renderer_visivel_sem_heartbeat_atinge_limites_de_recuperacao() {
+        assert!(renderer_precisa_recuperacao(true, false, 20_000, 15_000));
+        assert!(renderer_precisa_recuperacao(true, false, 90_000, 60_000));
+    }
+}
+
 /// Padrão obrigatório para diálogos nativos: a janela principal é escondida
 /// e o seletor roda em processo auxiliar, sem HWND owner. Isso evita que a
 /// janela TOPMOST/WebView2 dispute ativação com o diálogo do Shell. O guard
@@ -377,6 +400,14 @@ async fn drag_files_many(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
+    caminhos_para_arrasto(state.inner(), ids).await
+}
+
+/// Resolve os caminhos de uma seleção para arrasto do sistema.
+async fn caminhos_para_arrasto(
+    state: &AppState,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
     let (entries, dir) = {
         let store = lock_store(&state.store);
         let mut seen = std::collections::HashSet::new();
@@ -418,6 +449,40 @@ async fn drag_files_many(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Arrasto OLE de arquivos com `CF_HDROP` + `CF_UNICODETEXT`. É o que permite
+/// soltar arquivos/caminhos em terminais, consoles e campos de texto, que
+/// recusam `CF_HDROP` (cursor de bloqueado) mas aceitam texto.
+#[tauri::command]
+async fn drag_paths_ole(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<bool, String> {
+    marcar_arrasto_iniciado(&app);
+    let paths = caminhos_para_arrasto(state.inner(), ids).await?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let refs: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
+        let result = win32::drag_paths(&refs);
+        match &result {
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Accepted) => {
+                crate::log("drag OLE paths: destino confirmou transferencia")
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::Cancelled) => {
+                crate::log("drag OLE paths: cancelado")
+            }
+            Ok(rayclip_drag_text_ole::DragImageOutcome::DroppedWithoutEffect) => {
+                crate::log("drag OLE paths: solto sem efeito")
+            }
+            Err(e) => crate::log(&format!("drag OLE paths: failed: {e}")),
+        }
+        let _ = tx.send(result.map(|_| true));
+    })
+    .map_err(|e| format!("schedule native paths drag: {e}"))?;
+    rx.recv()
+        .map_err(|e| format!("native paths drag thread ended: {e}"))?
 }
 
 /// Roda numa thread de bloqueio: o hover da lista chama isto para adiantar o
@@ -650,6 +715,14 @@ fn mime_of_path(p: &std::path::Path) -> String {
     .to_string()
 }
 
+/// Marca o arrasto como ativo e tira a janela de cima do destino. Usado por
+/// todos os arrastos (plugin de arquivos e OLE nativo): durante o arrasto a
+/// janela não pode se esconder nem cobrir o app que vai receber o drop.
+fn marcar_arrasto_iniciado(app: &AppHandle) {
+    ARRASTANDO.store(true, Ordering::SeqCst);
+    win32::set_topmost(main_hwnd(app), false);
+}
+
 /// O arrasto começou de verdade (o `dragstart` do Chromium aceitou o payload).
 #[tauri::command]
 fn drag_start(
@@ -666,10 +739,7 @@ fn drag_start(
     } else {
         crate::log("drag: comecou");
     }
-    ARRASTANDO.store(true, Ordering::SeqCst);
-    // A janela normal fica sempre no topo. Durante OLE isso cobre o destino
-    // (Paint/Explorer) e o Windows não consegue entregar o drop a ele.
-    win32::set_topmost(main_hwnd(&app), false);
+    marcar_arrasto_iniciado(&app);
 }
 
 /// Inicia arrasto textual nativo no thread principal do Windows. O WebView2
@@ -679,6 +749,7 @@ fn drag_text(app: AppHandle, text: String) -> Result<(), String> {
     if text.len() > MAX_ARRASTO_TEXTO {
         return Err("texto grande demais para arrastar".into());
     }
+    marcar_arrasto_iniciado(&app);
     crate::log(&format!(
         "drag OLE text: solicitado chars={} first_codepoint={:?}",
         text.chars().count(),
@@ -702,6 +773,7 @@ fn drag_text(app: AppHandle, text: String) -> Result<(), String> {
 /// Entrega os formatos de imagem pelo IDataObject OLE, como espera o Paint.
 #[tauri::command]
 async fn drag_image(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    marcar_arrasto_iniciado(&app);
     let (entry, bytes, dir) = {
         let store = lock_store(&state.store);
         let entry = store
@@ -789,6 +861,7 @@ async fn drag_images(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<bool, String> {
+    marcar_arrasto_iniciado(&app);
     let (entries, dir) = {
         let store = lock_store(&state.store);
         let mut seen = std::collections::HashSet::new();
@@ -1460,6 +1533,17 @@ static INSTALANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// Quantos `reload()` já foram tentados sem a página voltar a dar sinal.
 static TENTATIVAS_RELOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Impede que dois ciclos de recuperação tentem substituir a mesma instância.
+static RECUPERACAO_RENDERER_INICIADA: AtomicBool = AtomicBool::new(false);
+
+fn renderer_precisa_recuperacao(
+    shown: bool,
+    minimized: bool,
+    uptime_ms: u64,
+    heartbeat_age_ms: u64,
+) -> bool {
+    shown && !minimized && uptime_ms >= 20_000 && heartbeat_age_ms >= 15_000
+}
 static SETTINGS_SAVE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1470,6 +1554,7 @@ fn heartbeat() {
         log("renderer voltou a responder heartbeat");
     }
     TENTATIVAS_RELOAD.store(0, Ordering::SeqCst);
+    RECUPERACAO_RENDERER_INICIADA.store(false, Ordering::SeqCst);
 }
 
 fn set_shown(v: bool) {
@@ -1479,13 +1564,29 @@ fn set_shown(v: bool) {
 /// Avisa a UI que o histórico mudou. Com a janela escondida o frontend não
 /// precisa da lista (que tem alguns MB): ao mostrar, `clipboard:focus` já
 /// recarrega. Sem isso, cada cópia custava ~1 MB de IPC à toa.
+/// Um evento de mudança já está agendado na janela de coalescência.
+static NOTIFY_PENDENTE: AtomicBool = AtomicBool::new(false);
+
 fn notify_changed(app: &AppHandle) {
     let vis = visible_now(app);
     if cfg!(debug_assertions) {
         log(&format!("notify: janela visivel={vis}"));
     }
     if vis {
-        let _ = app.emit("clipboard:changed", ());
+        // Coalesce: a indexação de links/OCR conclui dezenas de itens por
+        // segundo e cada evento dispara uma busca de 2000 entradas (204 KB)
+        // na WebView. Um emit por janela de 400 ms basta para a lista
+        // acompanhar e evita travar a interface.
+        if !NOTIFY_PENDENTE.swap(true, Ordering::SeqCst) {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                NOTIFY_PENDENTE.store(false, Ordering::SeqCst);
+                if visible_now(&app) {
+                    let _ = app.emit("clipboard:changed", ());
+                }
+            });
+        }
     }
 }
 
@@ -3322,6 +3423,142 @@ async fn export_image_path(state: State<'_, AppState>, id: String) -> Result<Str
     .map_err(|e| e.to_string())?
 }
 
+/// Resolve os caminhos de uma seleção para "Copiar como caminho".
+///
+/// Ordem por entrada: caminho original no disco (`paths`, inclusive imagens
+/// vindas do Explorer), texto que é um caminho de arquivo existente, e por fim
+/// a imagem guardada no banco, materializada em `<dados>/exports/` como antes.
+async fn caminhos_das_entradas(
+    state: &AppState,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let (itens, dir) = {
+        let store = lock_store(&state.store);
+        let mut vistos = std::collections::HashSet::new();
+        let mut itens = Vec::new();
+        for id in ids.into_iter().filter(|id| vistos.insert(id.clone())) {
+            let entry = store
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("entry not found: {id}"))?;
+            let bytes = if entry.has_image {
+                store.image_bytes(&id)
+            } else {
+                None
+            };
+            itens.push((id, entry, bytes));
+        }
+        (itens, store.dir.clone())
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = dir.join("exports");
+        let mut saida: Vec<String> = Vec::new();
+        for (id, mut entry, bytes) in itens {
+            if !entry.paths.is_empty() {
+                saida.extend(entry.paths.iter().cloned());
+                continue;
+            }
+            if let Some(p) = caminho_do_texto(&entry) {
+                saida.push(p.to_string_lossy().into_owned());
+                continue;
+            }
+            let Some(bytes) = bytes else {
+                return Err(format!("this entry has no path: {id}"));
+            };
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            if !entry.gif && bytes.starts_with(b"GIF8") {
+                entry.gif = true;
+            }
+            let path = folder.join(nome_materializado(&entry, &id));
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            saida.push(path.to_string_lossy().into_owned());
+        }
+        Ok(saida)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_paths(state: State<'_, AppState>, ids: Vec<String>) -> Result<Vec<String>, String> {
+    caminhos_das_entradas(state.inner(), ids).await
+}
+
+/// Copia os caminhos da seleção ("Copiar como caminho") e registra no histórico
+/// uma entrada nova com todos eles, sem depender da captura do clipboard.
+#[tauri::command]
+async fn copy_paths_entry(app: AppHandle, ids: Vec<String>) -> Result<Vec<String>, String> {
+    let paths = {
+        let state = app.state::<AppState>();
+        caminhos_das_entradas(state.inner(), ids).await?
+    };
+    if paths.is_empty() {
+        return Err("no path".into());
+    }
+    let texto = if paths.len() > 1 {
+        paths
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    } else {
+        format!("\"{}\"", paths[0])
+    };
+    {
+        let app_clip = app.clone();
+        let texto_clip = texto.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _trava = lock_paste();
+            crate::capture::write_plain_text(&texto_clip)?;
+            let state = app_clip.state::<AppState>();
+            let seq = win32::sequence_number();
+            let mut g = lock_ignores(&state.ignore_sequences);
+            g.push(seq);
+            let extra = g.len().saturating_sub(8);
+            g.drain(..extra);
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    }
+
+    // A entrada no histórico é o próprio texto copiado (os caminhos entre aspas,
+    // um por linha), como "Copiar como caminho" do Windows — não uma entrada de
+    // arquivo apontando para o disco.
+    let built = crate::capture::build_entry(
+        crate::capture::Captured::Text {
+            text: texto,
+            html: None,
+            rtf: None,
+        },
+        Some("Rayclip".to_string()),
+        None,
+    )
+    .ok_or_else(|| "could not build entry".to_string())?;
+    let duplicate = {
+        let state = app.state::<AppState>();
+        let mut store = lock_store(&state.store);
+        let (stored_id, duplicate) = store.try_add(built.entry)?;
+        if !duplicate {
+            let saved = match (built.image.as_deref(), built.thumb.as_deref()) {
+                (Some(img), Some(th)) => store.try_put_image(&stored_id, img, Some(th)),
+                (Some(img), None) => store.try_put_image(&stored_id, img, None),
+                (None, Some(th)) => store.try_put_thumb(&stored_id, th),
+                (None, None) => Ok(()),
+            };
+            if let Err(error) = saved {
+                store.remove(&stored_id);
+                return Err(error);
+            }
+        }
+        duplicate
+    };
+    let _ = duplicate;
+    let _ = app.emit("clipboard:new", ());
+    Ok(paths)
+}
+
 /// Mesma coisa sem diálogo (usado nos testes automatizados).
 ///
 /// Escreve em **qualquer** caminho recebido, então só existe nas builds de
@@ -4176,6 +4413,15 @@ fn resposta_midia_com(
     })()
     .unwrap_or(0);
     buf.truncate(lidos);
+    // O arquivo pode ser removido ou truncado entre metadata e read. Não
+    // anuncie um intervalo maior do que os bytes efetivamente enviados.
+    if lidos == 0 {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Vec::new())
+            .unwrap_or_else(|_| Response::new(Vec::new()));
+    }
+    fim = ini + lidos as u64 - 1;
     // Este handler roda no thread da UI (§8.86): uma leitura lenta aqui
     // congela a janela. Registro para diagnóstico.
     let ms = t0.elapsed().as_millis();
@@ -4268,6 +4514,7 @@ fn resposta_midia_bytes(
         .status(StatusCode::PARTIAL_CONTENT)
         .header("Content-Type", mime)
         .header("Accept-Ranges", "bytes")
+        .header("Cache-Control", "no-store")
         .header("Content-Length", body.len().to_string())
         .header("Content-Range", format!("bytes {start}-{end}/{total}"))
         .body(body)
@@ -4344,8 +4591,9 @@ async fn youtube_download(
     mode: String,
     quality: String,
     folder: String,
+    conflict: String,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || youtube::download(app, url, mode, quality, folder))
+    tauri::async_runtime::spawn_blocking(move || youtube::download(app, url, mode, quality, folder, conflict))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -4447,12 +4695,38 @@ fn round_corners(win: &tauri::WebviewWindow) {
     let _ = win;
 }
 
+/// Grava no log **mesmo em release sem `RAYCLIP_LOG`**. Usado por um pânico:
+/// um aborto do processo precisa deixar a causa registrada.
+pub fn log_panico(msg: &str) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("rayclip.log"))
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = now.as_secs() % 86_400;
+        let _ = writeln!(
+            f,
+            "{:02}:{:02}:{:02}.{:03} {msg}",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60,
+            now.as_millis() % 1000
+        );
+    }
+}
+
 pub fn log(msg: &str) {
     // Build de release não escreve log por padrão. `RAYCLIP_LOG=1` liga **nesta
     // execução** (mesmo espírito do `RAYCLIP_CDP`): é o que permite diagnosticar
     // um problema que só aparece no build otimizado, sem mandar um binário de
     // depuração para quem está com o app instalado.
-    if !cfg!(debug_assertions) && std::env::var_os("RAYCLIP_LOG").is_none() {
+    if !cfg!(debug_assertions) && std::env::var("RAYCLIP_LOG").ok().as_deref() != Some("1") {
         return;
     }
     use std::io::Write;
@@ -4560,6 +4834,10 @@ fn show_window(app: &AppHandle) {
                 win32::faixa_nc(h.0 as isize)
             ));
             win32::force_foreground(h.0 as isize);
+            // `SetFocus` no HWND principal não garante que o filho WebView2
+            // receba o teclado: em algumas aberturas a janela ficava na frente
+            // com o primeiro item destacado, mas as teclas iam para o vazio.
+            focar_webview(&win);
             // Mostrar/reaplicar estilos pode devolver o backdrop ao estado AUTO.
             // Só escreve quando a consulta confirma que o efeito foi perdido.
             reaplicar_vidro_se_necessario(app, &win);
@@ -4571,6 +4849,18 @@ fn show_window(app: &AppHandle) {
         }
         let _ = app.emit("clipboard:focus", ());
     }
+}
+
+/// Move o foco de teclado para o controle do WebView2 (filho do HWND
+/// principal). Sem isto, a janela pode aparecer com a seleção visível e mesmo
+/// assim ignorar setas/Enter/atalhos até o usuário clicar dentro dela.
+fn focar_webview(win: &tauri::WebviewWindow) {
+    let _ = win.with_webview(|wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+        let _ = wv
+            .controller()
+            .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    });
 }
 
 /// Reaplica o efeito depois de o Tauri mostrar/reestilizar a janela. A leitura
@@ -4746,6 +5036,7 @@ fn toggle_window(app: &AppHandle) {
         let visible = visible_now(app);
         let focused = win.is_focused().unwrap_or(false);
         if visible && focused {
+            log("window: ocultada por toggle (não é encerramento do processo)");
             set_shown(false);
             let _ = win.hide();
         } else {
@@ -5459,6 +5750,17 @@ fn aplicar_cdp(contexto: &mut tauri::Context) {
 }
 
 pub fn run() {
+    // Um pânico em release aborta o processo (`ud2`, 0xc000001d) sem deixar
+    // rastro. Registra a causa no log antes de abortar.
+    let hook_anterior = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let local = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "local desconhecido".into());
+        log_panico(&format!("panic: {info} ({local})"));
+        hook_anterior(info);
+    }));
     // Depuração por CDP sob demanda (ver `aplicar_cdp`).
     let mut contexto = tauri::generate_context!();
     aplicar_cdp(&mut contexto);
@@ -5519,7 +5821,11 @@ pub fn run() {
     }
 
     let abrir_no_inicio = std::env::args().any(|a| a == "--open");
-    log(&format!("inicio: abrir_no_inicio={abrir_no_inicio}"));
+    let recuperacao_renderer = std::env::args().any(|a| a == "--recover-after-renderer");
+    log(&format!(
+        "inicio: abrir_no_inicio={abrir_no_inicio} recuperacao_renderer={recuperacao_renderer} RAYCLIP_LOG={}",
+        std::env::var("RAYCLIP_LOG").unwrap_or_else(|_| "off".into())
+    ));
 
     if win32::already_running() {
         // Já existe uma instância: pede a ela que mostre a janela (duplo clique
@@ -5632,7 +5938,7 @@ pub fn run() {
                 }
                 return Response::builder()
                         .header("Content-Type", mime)
-                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .header("Cache-Control", "no-store")
                         .body(bytes)
                         .unwrap_or_else(|_| Response::new(Vec::new()));
             }
@@ -5755,11 +6061,16 @@ pub fn run() {
                     } else {
                         "image/png"
                     };
-                    // A URL carrega `?v=<created_at>`: cache longo é seguro e
-                    // evita re-decriptar o mesmo blob a cada rolagem.
+                    // Miniaturas pequenas podem ser reutilizadas. A imagem
+                    // integral já está no histórico: não duplicar no cache HTTP.
+                    let cache = if kind == "thumb" {
+                        "public, max-age=31536000, immutable"
+                    } else {
+                        "no-store"
+                    };
                     Response::builder()
                         .header("Content-Type", mime)
-                        .header("Cache-Control", "public, max-age=31536000, immutable")
+                        .header("Cache-Control", cache)
                         .body(bytes)
                         .unwrap_or_else(|_| Response::new(Vec::new()))
                 }
@@ -5779,6 +6090,7 @@ pub fn run() {
             tray_rect,
         drag_files,
         drag_files_many,
+            drag_paths_ole,
             drag_start,
             drag_text,
             drag_image,
@@ -5802,6 +6114,8 @@ pub fn run() {
             paste_files,
             save_image_as,
             export_image_path,
+            export_paths,
+            copy_paths_entry,
             save_entry_as,
             save_image_to,
             save_many,
@@ -5927,6 +6241,7 @@ pub fn run() {
                     // pede o foco, do jeito que o resto do app espera.
                     let _ = win.show();
                     let _ = win.set_focus();
+                    focar_webview(&win);
                     set_shown(true);
                     reaplicar_vidro_se_necessario(app.handle(), &win);
                 } else {
@@ -5988,6 +6303,16 @@ pub fn run() {
                             let Ok(settings) = core.Settings() else {
                                 return;
                             };
+                            // Menu de contexto nativo do WebView2 (Reload/Back/Salvar
+                            // imagem/Inspecionar) não pode aparecer sobre a interface: os
+                            // menus do Rayclip são próprios. Ctrl+scroll também não pode
+                            // dar zoom na página (quebrava o layout e persistia entre sessões).
+                            let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                            let _ = settings.SetIsZoomControlEnabled(false);
+                            let _ = settings.SetIsStatusBarEnabled(false);
+                            if !cfg!(debug_assertions) {
+                                let _ = settings.SetAreDevToolsEnabled(false);
+                            }
                             // `AreBrowserAcceleratorKeysEnabled` é do ICoreWebView2Settings3.
                             if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
                                 let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
@@ -6005,15 +6330,15 @@ pub fn run() {
                         let nascimento = agora_ms();
                         loop {
                         std::thread::sleep(std::time::Duration::from_secs(5));
-                        if !SHOWN.load(Ordering::SeqCst) {
-                            continue;
-                        }
                         let agora = agora_ms();
                         let ultimo = ULTIMO_BATIMENTO.load(Ordering::SeqCst);
-                        // 20 s de carência: o WebView2 pode levar segundos para
-                        // começar a rodar JS numa máquina carregada.
                         let idade = agora.saturating_sub(nascimento);
-                        if idade < 20_000 || agora.saturating_sub(ultimo) < 15_000 {
+                        if !renderer_precisa_recuperacao(
+                            SHOWN.load(Ordering::SeqCst),
+                            UI_MINIMIZED.load(Ordering::SeqCst),
+                            idade,
+                            agora.saturating_sub(ultimo),
+                        ) {
                             continue;
                         }
                         let parado = agora.saturating_sub(ultimo);
@@ -6024,18 +6349,37 @@ pub fn run() {
                         // processo do navegador, então a saída é reiniciar o
                         // app (uma vez, para não virar laço).
                         if tentativa >= 2 {
+                            if RECUPERACAO_RENDERER_INICIADA
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_err()
+                            {
+                                continue;
+                            }
                             log(&format!(
-                                "renderer nao voltou apos {tentativa} reloads ({parado} ms) -> reiniciando o app"
+                                "renderer: sem heartbeat apos {tentativa} reloads ({parado} ms); solicitando reinicio coordenado"
                             ));
-                            let exe = std::env::current_exe().ok();
-                            if let Some(exe) = exe {
-                                let _ = std::process::Command::new(exe)
-                                    .arg("--open")
+                            let iniciado = std::env::current_exe().ok().and_then(|exe| {
+                                std::process::Command::new(exe)
+                                    .args(["--recover-after-renderer", "--open"])
                                     .stdout(std::process::Stdio::null())
                                     .stderr(std::process::Stdio::null())
-                                    .spawn();
+                                    .spawn()
+                                    .ok()
+                                    .map(|_| ())
+                            }).is_some();
+                            if iniciado {
+                                // Saída pelo ciclo do Tauri, não `process::exit`:
+                                // permite executar callbacks de encerramento e
+                                // soltar recursos antes de o SO liberar o mutex.
+                                log("renderer: processo substituto iniciado; encerrando via Tauri para liberar mutex");
+                                app_vigia.exit(0);
+                                return;
                             }
-                            std::process::exit(0);
+                            RECUPERACAO_RENDERER_INICIADA.store(false, Ordering::SeqCst);
+                            log("renderer: não foi possível iniciar substituto; mantendo processo atual e evitando loop");
+                            ULTIMO_BATIMENTO.store(agora_ms(), Ordering::SeqCst);
+                            TENTATIVAS_RELOAD.store(0, Ordering::SeqCst);
+                            continue;
                         }
                         log(&format!(
                             "renderer morto: sem heartbeat ha {parado} ms -> reload ({})",
@@ -6105,6 +6449,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                log("window: CloseRequested interceptado; ocultando na bandeja, processo permanece ativo");
                 api.prevent_close();
                 let _ = window.hide();
                 set_shown(false);
@@ -6144,6 +6489,30 @@ pub fn run() {
                     if UI_MINIMIZED.swap(minimized, Ordering::SeqCst) != minimized {
                         let _ = window.emit("app:minimized", minimized);
                     }
+                    // O HWND recebe WM_ACTIVATE antes de o DWM terminar a
+                    // composição. Faz uma confirmação tardia e sincroniza o CSS
+                    // com o estado nativo real (não apenas com a preferência).
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(220));
+                        if let Some(win) = app.get_webview_window("main") {
+                            // Não refocar o WebView aqui: `SetFocus` no filho tira
+                            // o foco do HWND principal, o tao emite Focused(false)
+                            // e Focused(true) de volta, e este handler reagenda o
+                            // ciclo a cada 220 ms (o texto do campo pisca sem parar).
+                            // O teclado é devolvido por `show_window`, WM_ACTIVATE e
+                            // `force_foreground`.
+                            reaplicar_vidro_se_necessario(&app, &win);
+                            let available = win
+                                .hwnd()
+                                .ok()
+                                .is_some_and(|h| win32::backdrop_translucido_aplicado(h.0 as isize));
+                            let _ = app.emit(
+                                "system:backdrop",
+                                serde_json::json!({ "available": available }),
+                            );
+                        }
+                    });
                 }
             }
             tauri::WindowEvent::Focused(false) => {

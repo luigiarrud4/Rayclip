@@ -200,6 +200,17 @@ export function ImageViewer({
   }));
   const [zoom, setZoom] = useState(1);
   const resize = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (!el.getAttribute("src")) el.src = src;
+    return () => {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    };
+  }, [src, video, embed]);
 
   // Esc/Espaço fecham **aqui** e não vazam para os atalhos do app.
   useEffect(() => {
@@ -264,6 +275,7 @@ export function ImageViewer({
           ) : video ? (
             <video
               className="viewer-video"
+              ref={videoRef}
               src={src}
               autoPlay
               muted
@@ -273,7 +285,7 @@ export function ImageViewer({
               controlsList="nodownload"
             />
           ) : (
-            <ZoomableImage src={src} onZoom={setZoom} />
+            <ZoomableImage key={src} src={src} onZoom={setZoom} />
           )}
         </div>
         <div className="viewer-foot">

@@ -90,8 +90,8 @@ export const youtubePickFolder = () => invoke<string | null>("youtube_pick_folde
 export const youtubeProbeSizes = (url: string) =>
   invoke<YoutubeMediaSizes | null>("youtube_probe_sizes", { url });
 export const youtubeCancelProbe = () => invoke<void>("youtube_cancel_probe");
-export const youtubeDownload = (url: string, mode: string, quality: string, folder: string) =>
-  invoke<string>("youtube_download", { url, mode, quality, folder });
+export const youtubeDownload = (url: string, mode: string, quality: string, folder: string, conflict = "ask") =>
+  invoke<string>("youtube_download", { url, mode, quality, folder, conflict });
 export const youtubeCancelDownload = () => invoke<boolean>("youtube_cancel_download");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) =>
@@ -134,6 +134,18 @@ export const saveImageAs = (id: string, format: string) =>
 /** Materializa uma cópia sem criptografia em exports/ e devolve seu caminho. */
 export const exportImagePath = (id: string) =>
   invoke<string>("export_image_path", { id });
+/**
+ * Caminhos de uma seleção para "Copiar como caminho": arquivo original quando
+ * existe no disco, texto que é caminho de arquivo, ou imagem exportada.
+ */
+export const exportPaths = (ids: string[]) =>
+  invoke<string[]>("export_paths", { ids });
+/**
+ * "Copiar como caminho": copia os caminhos para o clipboard e cria uma entrada
+ * nova no histórico com todos eles.
+ */
+export const copyPathsEntry = (ids: string[]) =>
+  invoke<string[]>("copy_paths_entry", { ids });
 /** "Save as…" para qualquer entrada (imagem, texto, link, arquivo). */
 export const saveEntryAs = (id: string, format: string) =>
   invoke<string | null>("save_entry_as", { id, format });
@@ -175,6 +187,8 @@ export const dragEnd = () => invoke<void>("drag_end");
  */
 export const dragFiles = (id: string) => invoke<string[]>("drag_files", { id });
 export const dragFilesMany = (ids: string[]) => invoke<string[]>("drag_files_many", { ids });
+/** Arrasto OLE de arquivos com CF_HDROP + texto (terminais/consoles aceitam). */
+export const dragPathsOle = (ids: string[]) => invoke<boolean>("drag_paths_ole", { ids });
 
 /**
  * Cola vários **arquivos** de uma vez: uma `CF_HDROP` com todos os caminhos e

@@ -149,7 +149,8 @@ fn estimate_download_size(
     deno: &Path,
     url: &str,
     selector: Option<&str>,
-) -> Result<u64, String> {
+    template: &Path,
+) -> Result<(u64, Option<PathBuf>, Option<u32>), String> {
     let mut command = Command::new(yt);
     command
         .arg("--no-playlist")
@@ -160,6 +161,10 @@ fn estimate_download_size(
         .arg("--js-runtimes")
         .arg(format!("deno:{}", deno.display()))
         .arg("--skip-download")
+        .arg("--windows-filenames")
+        .arg("--merge-output-format").arg("mp4")
+        .arg("--output").arg(template)
+        .arg("--print").arg("FILE|%(filename)j|%(height)s")
         .arg("--print")
         .arg("SIZE|%(filesize)s|%(filesize_approx)s");
     if let Some(selector) = selector {
@@ -205,9 +210,16 @@ fn estimate_download_size(
     DOWNLOAD_PID.store(0, Ordering::SeqCst);
     let output = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
     if !status.is_some_and(|status| status.success()) {
-        return Ok(0);
+        return Ok((0, None, None));
     }
-    Ok(output.lines().find_map(parse_size_line).unwrap_or(0))
+    let file = output.lines().find_map(|line| {
+        let rest = line.strip_prefix("FILE|")?;
+        let (name, height) = rest.rsplit_once('|')?;
+        let name: String = serde_json::from_str(name).ok()?;
+        Some((PathBuf::from(name), height.parse::<u32>().ok()))
+    });
+    let (path, height) = file.map_or((None, None), |(p, h)| (Some(p), h));
+    Ok((output.lines().find_map(parse_size_line).unwrap_or(0), path, height))
 }
 
 struct DownloadGuard;
@@ -1155,6 +1167,36 @@ fn prepared_output(
             reported.display()
         ));
     }
+    // O título pode ser truncado em bytes ou sofrer perda de caracteres na
+    // saída do processo. O template inclui o ID entre colchetes; use-o apenas
+    // para arquivos novos, com a mesma extensão e sem ambiguidade.
+    let reported_name = reported.file_name().and_then(|name| name.to_str());
+    let id_suffix = reported_name.and_then(|name| {
+        let stem = Path::new(name).file_stem()?.to_str()?;
+        let (_, suffix) = stem.rsplit_once(" [")?;
+        let (id, tail) = suffix.split_once(']')?;
+        (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .then(|| format!(" [{id}]{tail}"))
+    });
+    if let Some(suffix) = id_suffix {
+        let mut matches = std::fs::read_dir(dir)
+            .map_err(|error| format!("Could not inspect the download folder: {error}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| !files_before.contains(path) && is_media_output(path))
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase)
+                    == reported.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase)
+                    && path.file_stem().and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem.ends_with(&suffix))
+            })
+            .filter_map(|path| stable_nonempty_file(&path).map(|size| (path, size)))
+            .collect::<Vec<_>>();
+        if matches.len() == 1 {
+            let (path, size) = matches.remove(0);
+            return Ok((path, size, true));
+        }
+    }
     Err(format!(
         "yt-dlp reported an output file, but no new stable media file matching its Windows-sanitized name was found: {}",
         reported.display()
@@ -1167,6 +1209,7 @@ pub fn download(
     mode: String,
     quality: String,
     folder: String,
+    conflict: String,
 ) -> Result<String, String> {
     let _download_guard = DOWNLOAD_LOCK
         .try_lock()
@@ -1242,13 +1285,44 @@ pub fn download(
     // O total aproximado vem dos metadados do formato selecionado. Em vídeos
     // com faixas separadas, yt-dlp já devolve a soma de vídeo e áudio.
     emit_download_stage(&app, "connecting");
-    let estimated_total = estimate_download_size(&yt, &deno, &url, selector.as_deref())?;
+    let mut template = download_output_template(dir);
+    let (estimated_total, predicted, height) =
+        estimate_download_size(&yt, &deno, &url, selector.as_deref(), &template)?;
+    let mut predicted = predicted.ok_or("Could not determine the output filename; no files were changed.")?;
+    if mode == "audio" {
+        predicted.set_extension("mp3");
+    }
+    if predicted.is_file() {
+        match conflict.as_str() {
+            "ask" => return Err(format!("download-conflict|{}", predicted.display())),
+            "replace" => {},
+            "keep" => {
+                let label = if mode == "audio" { "audio".to_string() }
+                    else { height.map(|h| format!("{h}p")).unwrap_or_else(|| "video".into()) };
+                let stem = predicted.file_stem().and_then(|s| s.to_str()).ok_or("Invalid filename")?;
+                let ext = predicted.extension().and_then(|s| s.to_str()).ok_or("Invalid extension")?;
+                let mut n = 1u32;
+                loop {
+                    let suffix = if n == 1 { format!(" - {label}") } else { format!(" - {label} ({n})") };
+                    let candidate = dir.join(format!("{stem}{suffix}.{ext}"));
+                    if !candidate.exists() {
+                        template = dir.join(format!("%(title).180B [%(id)s]{suffix}.%(ext)s"));
+                        break;
+                    }
+                    n = n.checked_add(1).ok_or("Too many duplicate filenames")?;
+                }
+            },
+            _ => return Err("Invalid file conflict choice".into()),
+        }
+    }
     if DOWNLOAD_CANCELLED.load(Ordering::SeqCst) {
         return Err("Download cancelled by user.".into());
     }
 
     let mut cmd = Command::new(yt);
-    cmd.arg("--no-playlist")
+    cmd.env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .arg("--no-playlist")
         .arg("--newline")
         .arg("--no-colors")
         // Substitui caracteres proibidos no Windows (<>:"/\\|?* e controles)
@@ -1260,7 +1334,8 @@ pub fn download(
         .arg("--progress")
         .arg("--remote-components").arg("ejs:github")
         .arg("--js-runtimes").arg(format!("deno:{}", deno.display()))
-        .arg("--output").arg(download_output_template(dir))
+        .arg(if conflict == "replace" { "--force-overwrites" } else { "--no-overwrites" })
+        .arg("--output").arg(template)
         .arg("--progress-template")
         .arg("download:PROGRESS|%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress._speed_str)s|%(progress._eta_str)s")
         .arg("--progress-delta")

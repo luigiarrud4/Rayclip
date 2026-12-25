@@ -75,6 +75,7 @@ export function YoutubeDownloadDialog({
   const [installing, setInstalling] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflictPath, setConflictPath] = useState<string | null>(null);
 
   useEffect(() => {
     if (!busy) { setPhaseTick(0); return; }
@@ -163,18 +164,22 @@ export function YoutubeDownloadDialog({
     }
   };
 
-  const start = async () => {
+  const start = async (conflict: "ask" | "replace" | "keep" = "ask") => {
     if (!url.trim() || !folder || busy) return;
+    setConflictPath(null);
     setBusy(true);
     setError(null);
     setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "starting" });
     try {
-      const path = await api.youtubeDownload(url.trim(), mode, quality, folder);
+      const path = await api.youtubeDownload(url.trim(), mode, quality, folder, conflict);
       onDone(t("Media download finished: {path}", { path }), "ok");
       onClose();
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      if (message.toLowerCase().includes("cancelled by user")) {
+      if (message.startsWith("download-conflict|")) {
+        setConflictPath(message.slice("download-conflict|".length));
+        setProgress(null);
+      } else if (message.toLowerCase().includes("cancelled by user")) {
         setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "cancelled" });
         onDone(t("Media download cancelled"), "ok");
       } else {
@@ -284,11 +289,11 @@ export function YoutubeDownloadDialog({
               width="100%"
               disabled={busy}
               options={[
-                { value: "best", label: `${t("Best available")}${formatSizeSuffix(sizes?.video.best)}` },
-                { value: "1080", label: `1080p${formatSizeSuffix(sizes?.video["1080"])}` },
-                { value: "720", label: `720p${formatSizeSuffix(sizes?.video["720"])}` },
-                { value: "480", label: `480p${formatSizeSuffix(sizes?.video["480"])}` },
-                { value: "360", label: `360p${formatSizeSuffix(sizes?.video["360"])}` },
+                { value: "best", label: `${t("Best available")}${formatSizeSuffix(sizes?.video.best)}`, loading: probingSizes },
+                { value: "1080", label: `1080p${formatSizeSuffix(sizes?.video["1080"])}`, loading: probingSizes },
+                { value: "720", label: `720p${formatSizeSuffix(sizes?.video["720"])}`, loading: probingSizes },
+                { value: "480", label: `480p${formatSizeSuffix(sizes?.video["480"])}`, loading: probingSizes },
+                { value: "360", label: `360p${formatSizeSuffix(sizes?.video["360"])}`, loading: probingSizes },
               ]}
               onChange={setQuality}
             />
@@ -322,11 +327,20 @@ export function YoutubeDownloadDialog({
           <div className="yt-progress-foot"><span>{bytesLabel}</span><span>{[progress.speed, progress.eta ? t("ETA {time}", { time: progress.eta }) : ""].filter(Boolean).join(" · ")}</span></div>
         </div>}
 
+        {conflictPath && <div role="alert" className="yt-conflict">
+          <strong>{t("A file with this name already exists.")}</strong>
+          <div style={{ overflowWrap: "anywhere" }}>{conflictPath}</div>
+          <div className="yt-foot">
+            <button type="button" className="btn" onClick={() => setConflictPath(null)}>{t("Cancel")}</button>
+            <button type="button" className="btn" onClick={() => void start("keep")}>{t("Keep both")}</button>
+            <button type="button" className="btn primary" onClick={() => void start("replace")}>{t("Replace")}</button>
+          </div>
+        </div>}
         {error && <div className="yt-error">{error}</div>}
         <div className="yt-note">{t("Only download media you have permission to save. Site restrictions and access requirements still apply.")}</div>
         <div className="yt-foot">
             <button type="button" className="btn" onClick={() => busy ? void cancelDownload() : !installing && onClose()} disabled={cancelling || installing}>{installing ? t("Installing dependencies…") : busy ? (cancelling ? t("Cancelling…") : t("Cancel download")) : t("Cancel")}</button>
-          <button type="button" className="btn primary" onClick={() => void start()} disabled={busy || installing || !url.trim() || !folder || !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg)}>{busy ? t("Downloading…") : t("Download")}</button>
+          <button type="button" className="btn primary" onClick={() => void start()} disabled={busy || installing || !!conflictPath || !url.trim() || !folder || !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg)}>{busy ? t("Downloading…") : t("Download")}</button>
         </div>
       </div>
     </div>

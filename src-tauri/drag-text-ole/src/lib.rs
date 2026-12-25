@@ -150,6 +150,143 @@ pub fn drag_diagnostic(message: &str) {
     }
 }
 
+/// Texto no formato do "Copiar como caminho" do Windows: cada caminho entre
+/// aspas, um por linha (`\r\n`).
+fn caminhos_como_texto(paths: &[&str]) -> String {
+    if paths.len() > 1 {
+        paths
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    } else {
+        format!("\"{}\"", paths.first().copied().unwrap_or(""))
+    }
+}
+
+/// Arrasta arquivos/pastas pelo OLE publicando `CF_HDROP` **e**
+/// `CF_UNICODETEXT` (os caminhos entre aspas). O texto extra é o que permite
+/// soltar em terminais/consoles e campos de texto, que recusam `CF_HDROP`.
+#[cfg(windows)]
+pub fn drag_paths(paths: &[&str]) -> Result<DragImageOutcome, String> {
+    use std::mem::ManuallyDrop;
+    use windows::core::{implement, HRESULT};
+    use windows::Win32::Foundation::{
+        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
+    };
+    use windows::Win32::System::Com::{
+        IDataObject, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Ole::{
+        DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT,
+        DROPEFFECT_COPY,
+    };
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::Win32::UI::Shell::SHCreateDataObject;
+
+    #[implement(IDropSource)]
+    struct PathsDropSource;
+    impl IDropSource_Impl for PathsDropSource {
+        fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if escape.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if (keys & MK_LBUTTON) == MODIFIERKEYS_FLAGS(0) {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+        fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+    struct OleGuard;
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+
+    if paths.is_empty() {
+        return Err("nenhum caminho para arrastar".into());
+    }
+    let hdrop = hdrop_payload(paths)?;
+    let texto_clip = caminhos_como_texto(paths);
+    let texto_utf16: Vec<u16> = texto_clip
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let texto_bytes: Vec<u8> = texto_utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+
+    unsafe {
+        OleInitialize(None).map_err(|e| format!("OLE initialize: {e}"))?;
+        let _ole = OleGuard;
+        drag_diagnostic(&format!(
+            "begin paths={} all_exist={}",
+            paths.len(),
+            paths.iter().all(|p| std::path::Path::new(p).is_file())
+        ));
+        let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)
+            .map_err(|e| format!("OLE data object: {e}"))?;
+        for (format_id, payload) in [
+            (15u16, hdrop.as_slice()),       // CF_HDROP
+            (13u16, texto_bytes.as_slice()), // CF_UNICODETEXT
+        ] {
+            let memory = GlobalAlloc(GMEM_MOVEABLE, payload.len())
+                .map_err(|e| format!("path format allocation: {e}"))?;
+            let target = GlobalLock(memory);
+            if target.is_null() {
+                let _ = windows::Win32::Foundation::GlobalFree(memory);
+                return Err("path format lock failed".into());
+            }
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), target.cast::<u8>(), payload.len());
+            let _ = GlobalUnlock(memory);
+            let fmt = FORMATETC {
+                cfFormat: format_id,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as u32,
+                u: STGMEDIUM_0 { hGlobal: memory },
+                pUnkForRelease: ManuallyDrop::new(None),
+            };
+            if let Err(e) = data.SetData(&fmt, &medium, true) {
+                let _ = windows::Win32::Foundation::GlobalFree(memory);
+                drag_diagnostic(&format!("SetData format={format_id} failed: {e}"));
+                return Err(format!("publish path format {format_id}: {e}"));
+            }
+            let query = data.QueryGetData(&fmt);
+            drag_diagnostic(&format!("format={} QueryGetData=0x{:08X}", format_id, query.0 as u32));
+        }
+        let source: IDropSource = PathsDropSource.into();
+        let mut effect = DROPEFFECT::default();
+        let result = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
+        drag_diagnostic(&format!(
+            "DoDragDrop paths hr=0x{:08X} effect=0x{:08X} dropped={} cancelled={}",
+            result.0 as u32,
+            effect.0,
+            result == DRAGDROP_S_DROP,
+            result == DRAGDROP_S_CANCEL
+        ));
+        if result == DRAGDROP_S_DROP && effect.0 != 0 {
+            Ok(DragImageOutcome::Accepted)
+        } else if result == DRAGDROP_S_DROP {
+            Ok(DragImageOutcome::DroppedWithoutEffect)
+        } else if result == DRAGDROP_S_CANCEL {
+            Ok(DragImageOutcome::Cancelled)
+        } else {
+            result
+                .ok()
+                .map(|_| DragImageOutcome::Cancelled)
+                .map_err(|e| format!("DoDragDrop paths: {e}"))
+        }
+    }
+}
+
 /// Arrasta imagem pelo OLE oferecendo simultaneamente um arquivo (`CF_HDROP`)
 /// e os formatos de pixels (`CF_DIB`, `CF_DIBV5`, PNG). Alguns alvos, incluindo
 /// versões do Paint, preferem receber um arquivo para abrir; outros pedem os
@@ -222,6 +359,14 @@ pub fn drag_images(items: &[(&[u8], &str)]) -> Result<DragImageOutcome, String> 
     }
     let paths: Vec<&str> = items.iter().map(|(_, path)| *path).collect();
     let hdrop = hdrop_payload(&paths)?;
+    // Também publica os caminhos como texto (CF_UNICODETEXT): terminais e
+    // campos de texto recusam CF_HDROP e mostram o cursor de bloqueado.
+    let texto_clip = caminhos_como_texto(&paths);
+    let texto_utf16: Vec<u16> = texto_clip
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let texto_bytes: Vec<u8> = texto_utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
     let decoded = image::load_from_memory(bytes).map_err(|e| format!("decode image: {e}"))?;
     let (w, h) = image::GenericImageView::dimensions(&decoded);
     if w == 0 || h == 0 || (w as u64) * (h as u64) > 9_000_000 {
@@ -285,6 +430,7 @@ pub fn drag_images(items: &[(&[u8], &str)]) -> Result<DragImageOutcome, String> 
         dibv5.extend_from_slice(&dib[40..]);
         for (format_id, payload) in [
             (15u16, hdrop.as_slice()), // CF_HDROP: caminho do arquivo
+            (13u16, texto_bytes.as_slice()), // CF_UNICODETEXT: caminhos entre aspas
             (8u16, dib.as_slice()),
             (17u16, dibv5.as_slice()),
             (png_format as u16, png.as_slice()),

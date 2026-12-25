@@ -481,3 +481,125 @@ Rayclip permanece aberto para eventual rodada adicional.
   `npm run tauri -- build --no-bundle` e `git diff --check` concluídos. O build
   Tauri foi isolado em diretório de validação e não foi iniciado nem copiado para
   a instalação em uso; não houve reinício, `deploy.bat`, commit ou publicação.
+
+## Watchdog do WebView2 e confirmação do backdrop — 22/12/2026
+
+- **Relato externo:** Rayclip fechando ao abrir e transparência que altera a cor
+  sem blur em Windows 11 Pro 26H2, build informado `26300.10075`. O build é
+  recente; a versão do Windows, isoladamente, não prova suporte/funcionamento do
+  efeito na GPU/driver do colega.
+- **Causa identificada no código:** o watchdog iniciava um segundo executável e
+  chamava `process::exit(0)` imediatamente. A nova instância verificava o mutex
+  `Local\\RayclipSingletonV1` antes de o processo anterior liberar o handle;
+  podia concluir que já havia instância ativa e encerrar também. O handle criado
+  pelo processo proprietário agora fica retido explicitamente durante sua vida;
+  tentativas que encontram mutex existente fecham seus handles não proprietários.
+- **Recuperação coordenada:** o substituto recebe `--recover-after-renderer`,
+  aguarda a aquisição real do mutex em tentativas de 100 ms (limite 45 s), e só
+  então continua a inicialização. O processo anterior inicia a substituição uma
+  única vez e sai pelo ciclo de encerramento do Tauri, não por `process::exit`.
+  Se o spawn falhar, permanece ativo, registra o erro e reinicia a janela de
+  observação sem criar um loop de processos.
+- **Falsos positivos reduzidos:** o watchdog só considera renderer travado após
+  20 s de carência e 15 s sem heartbeat enquanto a janela está visível e não
+  minimizada. Ocultar por toggle, perder foco ou minimizar não é tratado como
+  crash. `CloseRequested` é interceptado e logado como ocultação para a bandeja,
+  não encerramento do processo.
+- **Diagnóstico:** Release só grava log quando `RAYCLIP_LOG=1` exatamente. O
+  startup registra o modo de recuperação e o estado da variável. Os logs do DWM
+  incluem build, estado da composição, HRESULT de `DwmSetWindowAttribute`,
+  HRESULT/valor de `DwmGetWindowAttribute`, tipo efetivo e se o fallback legado
+  teve Acrylic ou blur aceito por `SetWindowCompositionAttribute`. GPU/driver e
+  versão WebView2 continuam sendo coletados em worker com timeout.
+- **Backdrop:** DWM moderno (`DWMWA_SYSTEMBACKDROP_TYPE`, valor 3) e fallback
+  legado foram preservados. O fallback agora registra separadamente a aceitação
+  de Acrylic e de blur básico. Aceitação da chamada legada não é apresentada
+  como confirmação visual do blur; só o atributo DWM permite consultar o tipo
+  efetivo. A transparência CSS continua sendo independente e não comprova blur.
+- **Testes:** três regressões verificam carência inicial, exclusão de janela
+  oculta/minimizada e disparo nos limites corretos do watchdog.
+- **Validação:** `cargo test --lib` **154/154**, `cargo check`, `npm test`
+  **14/14**, `npm run build`, rustfmt nos dois arquivos Rust alterados e
+  `git diff --check` passaram. `npm run tauri -- build --no-bundle` também
+  concluiu em Release otimizado, com o executável isolado em
+  `src-tauri/target/diagnostic-validation/release/rayclip.exe`. Não foi iniciado
+  nem copiado para a instalação em uso. Permaneceu apenas o aviso conhecido do
+  linker sobre geração dos arquivos `.lib/.exp` e o aviso existente do bundle
+  identifier `com.rayclip.app`.
+- **Pendente de comprovação externa:** sem `%TEMP%\\rayclip.log` da máquina do
+  colega, ainda não é possível afirmar se o DWM realmente rejeita o Acrylic, se
+  o driver/WebView2 falha, ou se o relato de fechamento corresponde a crash
+  nativo. O código agora distingue melhor esses caminhos e registra os dados
+  necessários para fechar o diagnóstico.
+## Reaplicação do backdrop após troca de foco — 22/12/2026
+
+- Relato confirmado pelo usuário: o blur/acrílico funciona quando reaplicado manualmente, mas pode desaparecer após abrir/fechar o histórico do clipboard com `Win+V` algumas vezes ou não ser restaurado automaticamente ao abrir a janela.
+- Causa provável no fluxo: a subclasse já recuperava o backdrop em `WM_DWMCOMPOSITIONCHANGED` e `WM_THEMECHANGED`, mas não tratava a perda que ocorre em caminhos de ativação/visibilidade/reposicionamento sem essas mensagens.
+- Adicionado `REAPLICA_VIDRO_WM` (mensagem `WM_APP + 82`) e agendamento coalescido por `VIDRO_REAPLICACAO_PENDENTE`. `WM_NCACTIVATE`, `WM_ACTIVATE`, `WM_SHOWWINDOW` e `WM_WINDOWPOSCHANGED` agora pedem uma verificação fora do callback original.
+- A mensagem adiada consulta o estado efetivo e só chama `reaplica_vidro` quando `backdrop_translucido_aplicado` informa que o efeito foi perdido. Isso também respeita o fallback legado no Windows que não implementa `DWMWA_SYSTEMBACKDROP_TYPE`; não reescreve o efeito em cada troca de foco quando ele continua aplicado.
+- Ainda é necessária validação visual real com várias sequências de `Win+V`, pois a ferramenta de build não reproduz o compositor DWM nem a interface do clipboard do Windows.
+## Ciclo de vida do backdrop e sincronização com o frontend — 22/12/2026
+
+### Achados da auditoria
+
+- A aplicação nativa era feita no `setup`, logo após obter o HWND, antes de o WebView2 terminar necessariamente a inicialização e antes de o DWM estabilizar a composição. Um `DwmSetWindowAttribute` recusado nessa janela temporal não tinha uma segunda tentativa imediata garantida.
+- O frontend consultava `system_status` pelo cache normal de 30 segundos. Se a primeira consulta ocorresse antes da confirmação do backdrop, o CSS podia permanecer no estado opaco mesmo depois de uma recuperação nativa.
+- Os eventos Win32 de ativação/visibilidade já tinham uma mensagem coalescida de recuperação, mas a mudança de composição ainda fazia chamada direta dentro do callback e o caminho de confirmação não notificava consistentemente o frontend.
+- O `REAFIRMA_WM` podia chamar a recuperação mesmo quando o backdrop já estava confirmado, gerando escrita redundante no DWM.
+
+### Correções integradas
+
+- Acrescentado retry nativo limitado e progressivo (150 ms a 5 s, sete tentativas), usando timer da própria janela e coalescimento atômico. Falhas transitórias no primeiro `CreateWindow`/startup não dependem de polling de 30 segundos nem de clique manual.
+- Retry é cancelado e zerado quando o efeito é confirmado ou quando a configuração desativa a transparência. Esgotadas as tentativas, eventos futuros de ativação, visibilidade ou composição ainda podem iniciar uma nova recuperação.
+- `WM_DWMCOMPOSITIONCHANGED` e `WM_THEMECHANGED` agora usam a mesma mensagem adiada e idempotente dos eventos de ativação. O caminho `REAFIRMA_WM` consulta o estado antes de reescrever o backdrop.
+- Ao recuperar foco, o backend espera 220 ms, verifica/reaplica o estado nativo e emite `system:backdrop`; assim o CSS recebe o resultado real após a composição, não uma suposição baseada apenas na configuração.
+- A consulta inicial do frontend usa `systemStatus(true)`, ignorando o cache de 30 segundos para não herdar um estado anterior à criação/estabilização do HWND.
+- Mantidos `DWMWA_SYSTEMBACKDROP_TYPE` (Acrylic moderno) e `SetWindowCompositionAttribute` (Acrylic/blur legado). A confirmação distingue o valor efetivo do DWM do fallback aceito pelo user32.
+
+### Testes e limites
+
+- Adicionado teste unitário para os sete atrasos progressivos e o limite de retries.
+- Os testes automatizados validam política/limites, compilação e integração; não simulam o compositor DWM, o popup real do Win+V, drivers de GPU nem o timing de inicialização do WebView2.
+- A validação visual final deve cobrir iniciar o app já visível, iniciar na bandeja e abrir pelo atalho, alternar Win+V repetidamente e alternar a preferência de transparência durante a execução.
+
+### Resultado da rodada — 22/12/2026
+
+- `cargo test --lib`: **155/155** aprovados; inclui o novo teste dos retries do backdrop.
+- `cargo check`, `rustfmt --edition 2021 --check src\win32.rs src\lib.rs` e `git diff --check`: aprovados.
+- `npm test`: **14/14** aprovados; `npm run build`: aprovado.
+- `npm run tauri -- build --no-bundle`: Release otimizado gerado em `src-tauri/target/release/rayclip.exe` (13.337.088 bytes na verificação do artefato). A compilação adicional redundante foi interrompida para não consumir recursos; o executável Release já havia sido atualizado pela compilação anterior.
+- Não foi feita inspeção visual do Win+V nesta rodada. A instância já aberta usa `target/diagnostic-validation` e foi preservada; não foi fechada, substituída nem publicada. O Release novo não foi iniciado porque a instância atual ainda detém o mutex global.
+
+### Revisão integrada final — 22/12/2026
+
+#### Evidências de código
+
+- Revisitado o caminho completo: `setup` obtém o HWND, instala a subclasse e solicita o backdrop antes de mostrar a janela; `WM_ACTIVATE`, `WM_NCACTIVATE`, `WM_SHOWWINDOW`, `WM_WINDOWPOSCHANGED`, `WM_DWMCOMPOSITIONCHANGED` e `WM_THEMECHANGED` encaminham a confirmação/recovery pelo pump da janela; `Focused(true)` do Tauri faz confirmação tardia adicional; o frontend consulta `system_status(force=true)` e só liga a aparência translúcida quando a configuração, os efeitos do Windows e a confirmação nativa permitem.
+- `backdrop_translucido_aplicado` considera o valor efetivo `DWMWA_SYSTEMBACKDROP_TYPE == 3` no caminho moderno. Quando o atributo não é suportado, usa o aceite do `SetWindowCompositionAttribute` associado ao HWND como evidência disponível para Acrylic legado/blur; Windows 10 não fornece a mesma consulta DWM do atributo 38, portanto esse caminho não pode oferecer confirmação visual equivalente.
+- O retry é limitado e progressivo. Ao desativar a preferência, `BACKDROP_REQUESTED` é desligado e o timer é cancelado; mensagens/timers já enfileirados verificam novamente essa flag antes de reaplicar. A verificação de foco não chama `reaplica_vidro` se o estado nativo já está confirmado.
+- O vigia existente de 30 s permanece como última rede de segurança para perda do compositor/driver sem mensagem de janela observável; não é o único mecanismo: inicialização, mensagens Win32 e foco do Tauri acionam recuperação por evento, além do retry curto no pump.
+- As correções de mutex, encerramento coordenado do watchdog e logging em Release foram preservadas no diff; nenhuma alteração foi feita para contornar o mutex durante o teste.
+
+#### Validação automatizada
+
+- `cargo test --lib`: **155/155 aprovados**, incluindo os três testes de limiar/visibilidade do watchdog e o teste dos sete atrasos do retry.
+- `cargo check`: aprovado.
+- `rustfmt --edition 2021 --check src\win32.rs src\lib.rs`: aprovado.
+- `git diff --check`: aprovado.
+- `npm run tauri -- build --no-bundle`: aprovado; executou `tsc --noEmit`, `vite build` e compilação otimizada Tauri. Artefato atualizado: `src-tauri/target/release/rayclip.exe`, 13.337.088 bytes, timestamp 22/12/2026 15:59:28.
+- `npm test` não foi repetido nesta rodada: o frontend não recebeu novas alterações desde a execução anterior documentada (14/14 aprovados). O build atual voltou a executar o TypeScript (`tsc --noEmit`) e o Vite.
+
+#### Inspeção visual e bloqueio do ambiente
+
+- Não foi possível executar o novo Release em paralelo com segurança. A instância em uso continua ativa a partir de `src-tauri/target/diagnostic-validation/release/rayclip.exe` (PID observado 30604) e mantém o mutex global `Local\\RayclipSingletonV1`. O Release não possui perfil isolado habilitado; iniciar outra cópia tentaria usar o mesmo banco/estado e poderia interferir nos atalhos globais. Não encerramos a instância, não mudamos o mutex e não tocamos na instalação.
+- O repositório não contém um `UiShotHarness`/`PagesBench` executável nesta árvore; há imagens históricas e `harness_compare.py`, mas não um harness capaz de exercitar o DWM e o popup real do Win+V. Uma captura estática da janela existente não validaria o Release recém-compilado nem a perda do backdrop pelo Shell.
+- Portanto, compilação e consultas ao DWM no código não são apresentadas como prova de blur visual. A validação externa ainda necessária está descrita abaixo.
+
+#### Procedimento mínimo para a validação visual pendente
+
+1. Com a instância atual encerrada normalmente pelo usuário, iniciar `src-tauri/target/release/rayclip.exe` com `$env:RAYCLIP_LOG = '1'` (não substituir a instalação; executar diretamente o artefato de teste).
+2. Confirmar que o blur aparece sem tocar nas configurações; abrir/fechar `Win+V` pelo menos 10 vezes, incluindo alternância rápida de foco; observar se o fundo continua desfocado.
+3. Nas configurações do Rayclip, desligar e ligar a transparência; confirmar que desligado fica sólido e que ligado recupera o blur sem reiniciar.
+4. Se falhar, preservar `%TEMP%\\rayclip.log` e uma captura de tela do estado opaco. As linhas `vidro: apply`, `vidro: retry`, `vidro: recovery` e `system:backdrop`/consultas permitem distinguir rejeição do DWM, fallback legado e perda posterior.
+
+**Status:** implementação, integração e Release compilados; testes automatizados aprovados. A transparência ainda não é declarada definitivamente corrigida porque o ciclo visual real com Win+V não pôde ser executado sem interferir na instância atualmente em uso.

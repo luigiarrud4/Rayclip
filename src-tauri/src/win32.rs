@@ -263,16 +263,16 @@ fn set_accent(hwnd: isize, state: u32, tint: u32) -> bool {
     }
 }
 
-/// Aplica o melhor efeito legado disponível. O Acrylic chegou depois do blur
-/// básico; alguns builds/GPUs aceitam a API, mas recusam o estado Acrylic.
-fn set_legacy_backdrop(hwnd: isize, escuro: bool) -> bool {
+/// Retorna sucesso e qual nível do fallback foi aceito pelo user32.
+fn set_legacy_backdrop_detalhado(hwnd: isize, escuro: bool) -> (bool, bool, bool) {
     let tint = if escuro {
         0x55_0C_0A_0A_u32
     } else {
         0x55_FB_F9_F8_u32
     };
-    set_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint)
-        || set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, 0)
+    let acrylic = set_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
+    let blur = !acrylic && set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, 0);
+    (acrylic || blur, acrylic, blur)
 }
 
 /// Remove o blur acrílico (volta ao fundo sólido).
@@ -430,7 +430,7 @@ pub fn reaplica_vidro(hwnd: isize, escuro: bool) {
             0
         };
         let (_, actual) = backdrop_tipo_detalhado(hwnd);
-        let legacy = if hr != 0 || actual != DWMSBT_TRANSIENTWINDOW {
+        let (legacy, legacy_acrylic, legacy_blur) = if hr != 0 || actual != DWMSBT_TRANSIENTWINDOW {
             // Se a API aceitou o pedido mas a leitura imediata não confirma o
             // estado, não deixa um sucesso nominal esconder o defeito: limpa o
             // pedido DWM antes de tentar o mecanismo legado.
@@ -443,22 +443,53 @@ pub fn reaplica_vidro(hwnd: isize, escuro: bool) {
                     std::mem::size_of::<i32>() as u32,
                 );
             }
-            set_legacy_backdrop(hwnd, escuro)
+            set_legacy_backdrop_detalhado(hwnd, escuro)
         } else {
-            false
+            (false, false, false)
         };
         BACKDROP_LEGACY_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         BACKDROP_LEGACY_OK.store(legacy, std::sync::atomic::Ordering::Relaxed);
         let (query_hr, actual) = backdrop_tipo_detalhado(hwnd);
         crate::log(&format!(
-            "vidro: recovery build={:?} DWM={:?} solicitado=3 set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} aplicado={} legacy_aceito={}",
+            "vidro: recovery build={:?} DWM={:?} solicitado=3 set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} efetivo={} legacy_aceito={} legacy_acrylic={} legacy_blur={}",
             os_build(), dwm_composition_enabled(), hr as u32, dark_hr as u32,
-            query_hr as u32, actual, legacy
+            query_hr as u32, actual, legacy, legacy_acrylic, legacy_blur
         ));
         if !legacy && actual != DWMSBT_TRANSIENTWINDOW {
             crate::log("vidro: recovery falhou; DWM recusou e fallback legado também foi recusado");
         }
+        if backdrop_translucido_aplicado(hwnd) {
+            cancela_retry_backdrop(hwnd as HWND);
+        } else {
+            agenda_retry_backdrop(hwnd as HWND);
+        }
     }
+}
+
+/// Força a reaplicação do vidro depois de voltar da minimização.
+///
+/// O DWM pode manter `DWMWA_SYSTEMBACKDROP_TYPE = 3` mesmo já tendo descartado
+/// o acrílico enquanto a janela estava minimizada. `reaplica_vidro` só reescreve
+/// o mesmo valor (no-op) e a consulta continua confirmando "aplicado". Limpar o
+/// backdrop antes obriga o compositor a reconstruir o vidro do zero.
+pub fn forca_reaplica_vidro(hwnd: isize, escuro: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_NONE: i32 = 1;
+    let mut none = DWMSBT_NONE;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &mut none as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = set_acrylic_none(hwnd);
+    }
+    reaplica_vidro(hwnd, escuro);
 }
 
 /// Aplica o vidro. `escuro` é o modo do vidro do DWM: **tem de acompanhar o
@@ -473,6 +504,11 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
     const DWMSBT_TRANSIENTWINDOW: i32 = 3;
     BACKDROP_REQUESTED.store(kind > 1, std::sync::atomic::Ordering::Relaxed);
     BACKDROP_DARK.store(escuro, std::sync::atomic::Ordering::Relaxed);
+    if kind > 1 {
+        BACKDROP_RETRY_COUNT.store(0, std::sync::atomic::Ordering::Release);
+    } else {
+        cancela_retry_backdrop(hwnd as HWND);
+    }
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmExtendFrameIntoClientArea(
@@ -520,10 +556,10 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
         );
         // Windows 10 e Windows 11 anteriores ao 22H2 não implementam o atributo
         // 38. Neles tentamos Acrylic legado e, se recusado, blur clássico.
-        let mut legacy = false;
+        let (mut legacy, mut legacy_acrylic, mut legacy_blur) = (false, false, false);
         if hr != 0 {
             if kind > 1 {
-                legacy = set_legacy_backdrop(hwnd, escuro);
+                (legacy, legacy_acrylic, legacy_blur) = set_legacy_backdrop_detalhado(hwnd, escuro);
             } else {
                 let _ = set_acrylic_none(hwnd);
             }
@@ -559,19 +595,22 @@ pub fn apply_backdrop(hwnd: isize, kind: u32, escuro: bool) {
                 &mut none as *mut _ as *mut core::ffi::c_void,
                 std::mem::size_of::<i32>() as u32,
             );
-            legacy = set_legacy_backdrop(hwnd, escuro);
+            (legacy, legacy_acrylic, legacy_blur) = set_legacy_backdrop_detalhado(hwnd, escuro);
             (query_hr, actual) = backdrop_tipo_detalhado(hwnd);
         }
         BACKDROP_LEGACY_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
         BACKDROP_LEGACY_OK.store(legacy, std::sync::atomic::Ordering::Relaxed);
         let applied = actual == expected || legacy || kind <= 1;
         crate::log(&format!(
-            "vidro: apply build={:?} DWM={:?} solicitado={} escuro={} set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} efetivo={} legacy_aceito={} aplicado={}",
+            "vidro: apply build={:?} DWM={:?} solicitado={} escuro={} set_hr=0x{:08x} dark_hr=0x{:08x} query_hr=0x{:08x} efetivo={} legacy_aceito={} legacy_acrylic={} legacy_blur={} aplicado={}",
             os_build(), dwm_composition_enabled(), expected, escuro, hr as u32,
-            dark_hr as u32, query_hr as u32, actual, legacy, applied
+            dark_hr as u32, query_hr as u32, actual, legacy, legacy_acrylic, legacy_blur, applied
         ));
         if !applied {
             crate::log("vidro: efeito não confirmado; mantendo fallback visual CSS opaco");
+            agenda_retry_backdrop(hwnd as HWND);
+        } else {
+            cancela_retry_backdrop(hwnd as HWND);
         }
     }
     // Relatado no PC do usuário: a barra clássica **só** aparece no modo
@@ -836,6 +875,96 @@ pub fn flush_dwm() {
 // ---------------------------------------------------------------------------
 
 const REAFIRMA_WM: u32 = 0x8000 + 0x51; // WM_APP + 81
+const REAPLICA_VIDRO_WM: u32 = 0x8000 + 0x52; // WM_APP + 82
+static VIDRO_REAPLICACAO_PENDENTE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const TIMER_BACKDROP_RETRY: usize = 0x5244; // "RD" — retry do DWM
+static BACKDROP_RETRY_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BACKDROP_RETRY_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static VIDRO_REAPLICAR_FORCADO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static JANELA_MINIMIZADA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn backdrop_retry_delay(attempt: u32) -> Option<u32> {
+    const ATRASOS_MS: [u32; 7] = [150, 300, 600, 1_200, 2_000, 3_500, 5_000];
+    ATRASOS_MS.get(attempt as usize).copied()
+}
+
+/// Falhas durante CreateWindow/WebView2 podem ser transitórias: o HWND já
+/// existe, mas o DWM ainda não terminou de compor a janela. Usa tentativas
+/// limitadas e crescentes, disparadas pelo próprio pump (não polling global).
+fn agenda_retry_backdrop(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+    if !BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if BACKDROP_RETRY_PENDING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let tentativa = BACKDROP_RETRY_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let Some(atraso) = backdrop_retry_delay(tentativa) else {
+        // Fecha este ciclo, mas permite que uma próxima ativação/composição
+        // inicie uma nova série se o DWM voltar a ficar disponível.
+        BACKDROP_RETRY_COUNT.store(0, std::sync::atomic::Ordering::Release);
+        BACKDROP_RETRY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        crate::log(
+            "vidro: retries transitórios esgotados; aguardando próximo evento de janela/composição",
+        );
+        return;
+    };
+    let timer = unsafe { SetTimer(hwnd, TIMER_BACKDROP_RETRY, atraso, None) };
+    if timer == 0 {
+        BACKDROP_RETRY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    }
+    crate::log(&format!(
+        "vidro: retry agendado tentativa={} atraso_ms={} timer={}",
+        tentativa + 1,
+        atraso,
+        timer
+    ));
+}
+
+fn cancela_retry_backdrop(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+    BACKDROP_RETRY_COUNT.store(0, std::sync::atomic::Ordering::Release);
+    BACKDROP_RETRY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+    unsafe {
+        KillTimer(hwnd, TIMER_BACKDROP_RETRY);
+    }
+}
+
+/// Agenda a reaplicação fora do callback original do Windows. O DWM pode
+/// descartar o backdrop durante a troca de ativação (por exemplo, ao abrir
+/// Win+V); postar uma única mensagem evita chamadas recursivas e agrupa eventos.
+fn pede_reaplicar_vidro(hwnd: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+    if !BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if VIDRO_REAPLICACAO_PENDENTE
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        if unsafe { PostMessageW(hwnd, REAPLICA_VIDRO_WM, 0, 0) } == 0 {
+            VIDRO_REAPLICACAO_PENDENTE.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 /// Subclasse da janela principal.
 ///
@@ -867,8 +996,9 @@ unsafe extern "system" fn moldura_proc(
     _data: usize,
 ) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCHITTEST, WM_NCPAINT,
-        WM_STYLECHANGED, WM_THEMECHANGED, WM_TIMER,
+        WM_ACTIVATE, WM_DWMCOMPOSITIONCHANGED, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCHITTEST,
+        WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE, WM_STYLECHANGED, WM_THEMECHANGED, WM_TIMER,
+        WM_WINDOWPOSCHANGED,
     };
     // Mensagens **não documentadas** que o Windows manda para quem desenha a
     // legenda no caminho clássico (o mesmo que o "Aero glass" usa quando a
@@ -960,16 +1090,74 @@ unsafe extern "system" fn moldura_proc(
             let _ = DefSubclassProc(hwnd, msg, wp, -1);
             crate::log(&format!("moldura: NCACTIVATE wp={wp} lp={lp}"));
             pede_reafirmar(hwnd);
+            pede_reaplicar_vidro(hwnd);
             // Devolver 0 é "não repinte a moldura". Devolver 1 pede o contrário
             // — era o que podia desenhar a legenda em máquina sem composição.
             0
         }
+        // Win+V, menus do shell e diálogos podem fazer a janela perder/recuperar
+        // ativação ou ser reposicionada sem alterar as configurações do Rayclip.
+        // A reaplicação é postada e só escreve no DWM se o efeito continua pedido.
+        WM_ACTIVATE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED => {
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            // Ao ativar (principalmente ao voltar da minimização), o foco pode
+            // ficar no HWND principal em vez do filho WebView2; sem isso o
+            // teclado só volta depois de clicar dentro da janela.
+            if msg == WM_ACTIVATE && (wp & 0xFFFF) != 0 {
+                focar_filho_webview(hwnd as isize);
+            }
+            pede_reaplicar_vidro(hwnd);
+            result
+        }
         WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+        // Minimizar faz o DWM largar o acrílico; ao restaurar, ele pode
+        // continuar reportando tipo = 3 (atributo preservado, vidro descartado),
+        // então a checagem por consulta de `REAPLICA_VIDRO_WM` não reaplicava
+        // nada e a janela voltava sólida. Aqui a transição minimizada ->
+        // restaurada força a reconstrução do vidro (limpa antes de reaplicar).
+        WM_SIZE => {
+            const SIZE_MINIMIZED: usize = 1;
+            const SIZE_RESTORED: usize = 0;
+            const SIZE_MAXIMIZED: usize = 2;
+            let result = DefSubclassProc(hwnd, msg, wp, lp);
+            if wp == SIZE_MINIMIZED {
+                JANELA_MINIMIZADA.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else if (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED)
+                && JANELA_MINIMIZADA.swap(false, std::sync::atomic::Ordering::Relaxed)
+                && BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                VIDRO_REAPLICAR_FORCADO.store(true, std::sync::atomic::Ordering::Release);
+                pede_reaplicar_vidro(hwnd);
+            }
+            result
+        }
         // Batimento do pump da UI (§8.86): barato (uma store atômica) e prova
         // que o loop de mensagens está vivo. Segue para o DefSubclassProc.
         WM_TIMER if wp == TIMER_BOMBEIO => {
             bombeio_agora();
             DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        WM_TIMER if wp == TIMER_BACKDROP_RETRY => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
+            unsafe {
+                KillTimer(hwnd, TIMER_BACKDROP_RETRY);
+            }
+            BACKDROP_RETRY_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+                if backdrop_translucido_aplicado(hwnd as isize) {
+                    cancela_retry_backdrop(hwnd);
+                    crate::log("vidro: retry confirmou backdrop já aplicado");
+                } else {
+                    crate::log("vidro: retry transitório do backdrop");
+                    reaplica_vidro(
+                        hwnd as isize,
+                        BACKDROP_DARK.load(std::sync::atomic::Ordering::Acquire),
+                    );
+                }
+            } else {
+                cancela_retry_backdrop(hwnd);
+            }
+            0
         }
         // Reafirma em segundo plano: chamar `DwmSetWindowAttribute` ou
         // `SetWindowPos` dentro do callback de mudança de estilo é pedir
@@ -978,12 +1166,7 @@ unsafe extern "system" fn moldura_proc(
             pede_reafirmar(hwnd);
             let result = DefSubclassProc(hwnd, msg, wp, lp);
             if msg == WM_DWMCOMPOSITIONCHANGED || msg == WM_THEMECHANGED {
-                if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
-                    reaplica_vidro(
-                        hwnd as isize,
-                        BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                }
+                pede_reaplicar_vidro(hwnd);
             }
             result
         }
@@ -1003,7 +1186,9 @@ unsafe extern "system" fn moldura_proc(
                 crate::log(&format!("moldura: faixa {faixa:?} -> {depois:?}"));
             }
             if !nc_desenhado(hwnd as isize) {
-                if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+                    && !backdrop_translucido_aplicado(hwnd as isize)
+                {
                     reaplica_vidro(
                         hwnd as isize,
                         BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
@@ -1019,7 +1204,9 @@ unsafe extern "system" fn moldura_proc(
             // compõe no seu próprio ritmo), então apagar só "quando havia NC"
             // deixava passar o caso em que ele compõe logo em seguida.
             redesenhar_moldura(hwnd as isize);
-            if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed)
+                && !backdrop_translucido_aplicado(hwnd as isize)
+            {
                 reaplica_vidro(
                     hwnd as isize,
                     BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed),
@@ -1027,7 +1214,43 @@ unsafe extern "system" fn moldura_proc(
             }
             1
         }
+        REAPLICA_VIDRO_WM => {
+            VIDRO_REAPLICACAO_PENDENTE.store(false, std::sync::atomic::Ordering::Release);
+            let forcar = VIDRO_REAPLICAR_FORCADO.swap(false, std::sync::atomic::Ordering::AcqRel);
+            if BACKDROP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                let atual = backdrop_tipo(hwnd as isize);
+                if forcar || !backdrop_translucido_aplicado(hwnd as isize) {
+                    crate::log(&format!(
+                        "vidro: reaplicando após ativação/visibilidade (tipo={atual}, forcado={forcar})"
+                    ));
+                    let escuro = BACKDROP_DARK.load(std::sync::atomic::Ordering::Relaxed);
+                    if forcar {
+                        forca_reaplica_vidro(hwnd as isize, escuro);
+                    } else {
+                        reaplica_vidro(hwnd as isize, escuro);
+                    }
+                }
+            }
+            0
+        }
         _ => DefSubclassProc(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod backdrop_retry_tests {
+    use super::backdrop_retry_delay;
+
+    #[test]
+    fn retries_do_backdrop_tem_atraso_crescente_e_limite() {
+        assert_eq!(backdrop_retry_delay(0), Some(150));
+        assert_eq!(backdrop_retry_delay(1), Some(300));
+        assert_eq!(backdrop_retry_delay(2), Some(600));
+        assert_eq!(backdrop_retry_delay(3), Some(1_200));
+        assert_eq!(backdrop_retry_delay(4), Some(2_000));
+        assert_eq!(backdrop_retry_delay(5), Some(3_500));
+        assert_eq!(backdrop_retry_delay(6), Some(5_000));
+        assert_eq!(backdrop_retry_delay(7), None);
     }
 }
 
@@ -1450,6 +1673,61 @@ pub fn window_alive(hwnd: isize) -> bool {
     unsafe { IsWindow(hwnd as HWND) != 0 }
 }
 
+/// Foca o filho que realmente recebe o teclado — o controle do WebView2.
+///
+/// `SetFocus` no HWND principal não move o foco para o filho `Chrome_WidgetWin`
+/// (WebView2); depois de restaurar da minimização a janela ficava ativa com a
+/// seleção visível, mas as teclas só chegavam depois de um clique do mouse.
+/// Enumera os filhos visíveis e foca o primeiro que seja o WebView2.
+pub fn focar_filho_webview(hwnd: isize) {
+    unsafe extern "system" fn achar_filho(alvo: HWND, lp: isize) -> i32 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        let achado = &mut *(lp as *mut isize);
+        if *achado != 0 {
+            return 0;
+        }
+        if IsWindowVisible(alvo) == 0 {
+            return 1;
+        }
+        if class_name(alvo).starts_with("Chrome_WidgetWin") {
+            *achado = alvo as isize;
+            return 0;
+        }
+        1
+    }
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumChildWindows, GetGUIThreadInfo, IsChild, GUITHREADINFO,
+        };
+        let h = hwnd as HWND;
+        if h.is_null() || IsWindow(h) == 0 {
+            return;
+        }
+        let mut achado: isize = 0;
+        EnumChildWindows(h, Some(achar_filho), &mut achado as *mut isize as isize);
+        // Se o foco já está no WebView, não repete o SetFocus. Tirar o foco do
+        // HWND principal faz o tao emitir `Focused(false)`/`Focused(true)`, e
+        // quem reage a `Focused` volta a focar: vira um laço a cada 220 ms.
+        let mut pid = 0u32;
+        let tid = GetWindowThreadProcessId(h, &mut pid);
+        if tid != 0 {
+            let mut gi = GUITHREADINFO::default();
+            gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(tid, &mut gi) != 0 && !gi.hwndFocus.is_null() {
+                let alvo = if achado != 0 { achado as HWND } else { h };
+                if gi.hwndFocus == alvo || IsChild(alvo, gi.hwndFocus) != 0 {
+                    return;
+                }
+            }
+        }
+        if achado != 0 {
+            SetFocus(achado as HWND);
+            return;
+        }
+        SetFocus(h);
+    }
+}
+
 /// Force a window to the foreground even from a background process.
 /// Uses the AttachThreadInput trick because Windows blocks SetForegroundWindow
 /// for processes that did not receive the last input event.
@@ -1472,12 +1750,12 @@ pub fn force_foreground(hwnd: isize) {
             AttachThreadInput(cur, fg_thread, 1);
             SwitchToThisWindow(h, 1);
             SetForegroundWindow(h);
-            SetFocus(h);
+            focar_filho_webview(hwnd);
             AttachThreadInput(cur, fg_thread, 0);
         } else {
             SwitchToThisWindow(h, 1);
             SetForegroundWindow(h);
-            SetFocus(h);
+            focar_filho_webview(hwnd);
         }
     }
 }
@@ -1597,6 +1875,7 @@ pub fn thread_below_normal() {
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
+static INSTANCE_MUTEX: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 /// Só libera uma trava separada para debug quando os diretórios de dados,
 /// cache/importação e temporários foram explicitamente isolados. Sem isso,
@@ -1625,7 +1904,7 @@ fn debug_profile_is_isolated() -> bool {
 /// Single-instance guard: only one process may own the clipboard history store.
 pub fn already_running() -> bool {
     unsafe {
-        use windows_sys::Win32::Foundation::SetLastError;
+        use windows_sys::Win32::Foundation::{CloseHandle, SetLastError};
         // Debug só recebe trava própria quando o launcher de profiling declara
         // e comprova os quatro diretórios isolados. Um debug normal continua
         // bloqueado pelo mutex do release para não abrir o banco real em paralelo.
@@ -1643,12 +1922,41 @@ pub fn already_running() -> bool {
         // uma pasta que já existe deixa `ERROR_ALREADY_EXISTS` (183) — e o app
         // então "achava" que havia outra instância, sinalizava e morria sem
         // janela nenhuma. Zerar o erro antes é obrigatório.
-        SetLastError(0);
-        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if h.is_null() {
-            return false;
+        // O processo que inicia a recuperação espera a instância anterior
+        // liberar o mutex. Criar e abandonar handles em tentativas concorrentes
+        // também é evitado: somente o dono mantém o handle até o encerramento.
+        let recovering = std::env::args().any(|a| a == "--recover-after-renderer");
+        let deadline = std::time::Instant::now()
+            + if recovering {
+                std::time::Duration::from_secs(45)
+            } else {
+                std::time::Duration::ZERO
+            };
+        loop {
+            SetLastError(0);
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if h.is_null() {
+                crate::log(
+                    "instance: CreateMutexW falhou; não foi possível confirmar exclusividade",
+                );
+                return true;
+            }
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                let _ = INSTANCE_MUTEX.set(h as isize);
+                crate::log("instance: mutex exclusivo adquirido");
+                return false;
+            }
+            let _ = CloseHandle(h);
+            if !recovering || std::time::Instant::now() >= deadline {
+                if recovering {
+                    crate::log(
+                        "instance: timeout aguardando liberação do mutex; recuperação cancelada",
+                    );
+                }
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        GetLastError() == ERROR_ALREADY_EXISTS
     }
 }
 
@@ -2148,4 +2456,13 @@ pub fn drag_images(
     items: &[(&[u8], &str)],
 ) -> Result<rayclip_drag_text_ole::DragImageOutcome, String> {
     rayclip_drag_text_ole::drag_images(items)
+}
+
+/// Arrasto OLE de arquivos/pastas com `CF_HDROP` + `CF_UNICODETEXT` (caminhos
+/// entre aspas), para funcionar também em terminais e campos de texto.
+#[cfg(windows)]
+pub fn drag_paths(
+    paths: &[&str],
+) -> Result<rayclip_drag_text_ole::DragImageOutcome, String> {
+    rayclip_drag_text_ole::drag_paths(paths)
 }

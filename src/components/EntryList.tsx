@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { startDrag } from "@crabnebula/tauri-plugin-drag";
 import * as api from "../api";
 import type { Entry } from "../lib/types";
 import { displayTitle, mediaUrl } from "../lib/format";
@@ -157,7 +156,7 @@ async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false
   if (isImage && ids.length > 1) {
     _arrastando = true;
     try {
-      await api.dragStart();
+      if (!pointerDown.current) return;
       if (await api.dragImages(ids)) return;
     } catch (e) {
       console.warn("arrasto de múltiplas imagens falhou:", e);
@@ -172,7 +171,7 @@ async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false
   if (isImage && ids.length === 1) {
     _arrastando = true;
     try {
-      await api.dragStart();
+      if (!pointerDown.current) return;
       await api.dragImage(id);
     } catch (e) {
       console.warn("arrasto de imagem OLE falhou:", e);
@@ -182,21 +181,12 @@ async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false
     }
     return;
   }
-  // Gesto rápido: o caminho pode não ter vindo no hover. Buscar aqui mesmo
-  // (é só `is_file`, sem ler byte nenhum).
-  let caminhos = ids.length === 1 ? obterCaminhos(id) : undefined;
-  if (!caminhos?.length) {
-    try {
-      const c = ids.length === 1 ? await carregarCaminhos(id) : await api.dragFilesMany(ids);
-      if (c.length) {
-        caminhos = c;
-      }
-    } catch (e) {
-      console.warn("arrasto do sistema indisponivel:", e);
-      return;
-    }
-  }
-  if (!caminhos?.length || _arrastando) return;
+  // OLE próprio (CF_HDROP + CF_UNICODETEXT): além do arquivo, publica os
+  // caminhos como texto, que é o formato aceito por terminais/consoles e
+  // campos de texto — o plugin antigo só oferecia CF_HDROP e esses destinos
+  // mostravam o cursor de bloqueado.
+  if (_arrastando) return;
+  if (!pointerDown.current) return;
   _arrastando = true;
   const fim = () => {
     if (!_arrastando) return;
@@ -204,10 +194,7 @@ async function arrastarArquivo(id: string, ids: string[] = [id], isImage = false
     void api.dragEnd();
   };
   try {
-    // Primeiro tira a janela do topo para que Paint/Explorer possam receber o
-    // drop; só então o OLE inicia. `startDrag` só volta quando o gesto termina.
-    await api.dragStart();
-    await startDrag({ item: caminhos, icon: "" }, fim);
+    await api.dragPathsOle(ids);
   } catch (e) {
     console.warn("arrasto do sistema falhou:", e);
   } finally {
@@ -233,13 +220,7 @@ async function arrastarTexto(carregar: () => Promise<Arrasto | null>) {
     // O payload pode terminar de carregar depois de o usuário soltar o mouse.
     // Nesse caso não iniciar um OLE tardio que pareceria um arrasto fantasma.
     if (!p || p.text === null || !pointerDown.current) return;
-    await api.dragStart({
-      textLength: p.text.length,
-      firstCodepoint: p.text.codePointAt(0) ?? null,
-      formats: ["CF_UNICODETEXT"],
-    });
     iniciou = true;
-    if (!pointerDown.current) return;
     await api.dragText(p.text);
   } catch (e) {
     console.warn("arrasto textual OLE falhou:", e);
@@ -393,6 +374,14 @@ function EntryRow({
         if (e.button !== 0) return;
         pointerDown.current = true;
         press.current = { x: e.clientX, y: e.clientY };
+        // Captura o ponteiro: num gesto rápido o cursor pode sair da linha
+        // (31 px de altura) antes do primeiro pointermove, e sem a captura o
+        // evento ia para outra linha — o arrasto simplesmente não começava.
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // pointerId já liberado pelo navegador; o gesto segue normalmente.
+        }
       }}
       onPointerMove={(e) => {
         const p = press.current;
@@ -405,6 +394,12 @@ function EntryRow({
         // continua sendo clique.
         if (Math.hypot(e.clientX - p.x, e.clientY - p.y) < 4) return;
         press.current = null;
+        // OLE/plugin assumem o mouse; solta a captura para não disputar com ele.
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // sem captura ativa
+        }
         if (!porArquivo) {
           // Texto/link/cor: arrasto nativo OLE com CF_UNICODETEXT. O Chromium
           // não decide formato nem interpreta aspas/caminhos.
@@ -415,13 +410,23 @@ function EntryRow({
         arrastou.current = true;
         void arrastarArquivo(entry.id, dragIds ?? [entry.id], entry.hasImage);
       }}
-      onPointerUp={() => {
+      onPointerUp={(e) => {
         pointerDown.current = false;
         press.current = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // sem captura ativa
+        }
       }}
-      onPointerCancel={() => {
+      onPointerCancel={(e) => {
         pointerDown.current = false;
         press.current = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // sem captura ativa
+        }
       }}
       // Linha que é arquivo **não** ganha o `draggable` do Chromium: dois
       // arrastos ao mesmo tempo (o do navegador e o do sistema) travam a janela.

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-export type Option<T extends string | number = number> = { value: T; label: string };
+export type Option<T extends string | number = number> = { value: T; label: string; loading?: boolean };
 
 // Um menu aberto por vez: abrir outro fecha o anterior.
 const openMenus = new Set<() => void>();
@@ -99,7 +99,7 @@ export function Dropdown<T extends string | number = number>({
           if (!disabled) setOpen((v) => !v);
         }}
       >
-        <span>{current?.label}</span>
+        <span>{current?.label}{current?.loading && <span className="yt-size-spinner" aria-hidden="true" />}</span>
         <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden>
           <path
             d="M3 4.5 6 7.5 9 4.5"
@@ -128,7 +128,7 @@ export function Dropdown<T extends string | number = number>({
                 setOpen(false);
               }}
             >
-              {o.label}
+              {o.label}{o.loading && <span className="yt-size-spinner" aria-hidden="true" />}
             </button>
           ))}
         </div>

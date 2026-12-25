@@ -50,6 +50,9 @@ export function kindLabel(kind: string, t: T): string {
 }
 
 const PT: Record<string, string> = {
+  "A file with this name already exists.": "Já existe um arquivo com este nome.",
+  "Keep both": "Manter os dois",
+  "Replace": "Substituir",
   // ---------------------------------------------------------------- tipos
   Text: "Texto",
   Image: "Imagem",
@@ -580,6 +583,9 @@ Object.assign(PT, {
   "Copy Color as…": "Copiar cor como…",
   "Copy as Path": "Copiar como caminho",
   "Image path copied": "Caminho da imagem copiado",
+  "Path copied": "Caminho copiado",
+  "Paths copied": "Caminhos copiados",
+  "Image paths copied": "Caminhos das imagens copiados",
   "Copied {label} to clipboard": "{label} copiado para o clipboard",
   "Copy failed — {msg}": "Falha ao copiar — {msg}",
   "Delete Recent Entries…": "Apagar entradas recentes…",

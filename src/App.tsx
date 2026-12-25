@@ -56,6 +56,23 @@ function recentWindowLabel(min: number, t: (s: string, v?: Record<string, string
   return t("Last 24 Hours");
 }
 
+/** Mesma regra de `caminho_do_texto` no Rust (a existência no disco é conferida lá). */
+function textoPareceCaminho(text: string | null | undefined): boolean {
+  const s = (text ?? "").trim();
+  if (!s || s.includes("\n") || s.includes("\r")) return false;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) return false;
+  return s.length >= 4 && s.includes(":");
+}
+
+/** A entrada tem (ou pode gerar) um caminho local para "Copiar como caminho". */
+function podeCopiarCaminho(e: Entry): boolean {
+  return (
+    e.paths.length > 0 ||
+    (e.kind === "image" && !!e.hasImage) ||
+    textoPareceCaminho(e.text)
+  );
+}
+
 /** "Últimos 5 minutos" para a mensagem de confirmação. */
 function recentWhenLabel(min: number, t: (s: string, v?: Record<string, string | number>) => string) {
   if (min < 60) return t("{n} minutes", { n: min });
@@ -358,6 +375,8 @@ export default function App() {
     void api.ocrPending();
     void api.linkPending();
     void api.getSettings().then(setCfg);
+    let backdropFallback: number | undefined;
+    let backdropSeq = 0;
     const subs = [
       listen("clipboard:pasted", () =>
         report("ok", tRef.current("Pasted into the app you came from"))
@@ -392,15 +411,29 @@ export default function App() {
         }
       }),
       listen<{ available: boolean }>("system:backdrop", (e) => {
-        setOsBackdropAvailable(e.payload.available);
-        void api.getSettings().then((settings) => {
-          setCfg(settings);
-          applyTheme(settings);
-        });
+        const seq = ++backdropSeq;
+        window.clearTimeout(backdropFallback);
+        // O DWM pode reportar indisponibilidade durante uma troca de ativação.
+        // Não pinte o fundo opaco por um único quadro: confirme a persistência.
+        const update = () => {
+          void api.systemStatus(true).then((status) => {
+            if (seq !== backdropSeq) return;
+            setOsBackdropAvailable(status.backdropAvailable !== false);
+            void api.getSettings().then((settings) => {
+              if (seq !== backdropSeq) return;
+              setCfg(settings);
+              applyTheme(settings);
+            });
+          });
+        };
+        if (e.payload.available) update();
+        else backdropFallback = window.setTimeout(update, 700);
       }),
     ];
     focusSearch();
     return () => {
+      ++backdropSeq;
+      window.clearTimeout(backdropFallback);
       subs.forEach((p) => p.then((un) => un()));
     };
   }, [refresh]);
@@ -411,7 +444,9 @@ export default function App() {
     if (!cfg) return;
     let alive = true;
     applyTheme(cfg);
-    void api.systemStatus().then((s) => {
+    // A leitura inicial não pode reutilizar o cache do status: o HWND e o
+    // backdrop nativo podem ter acabado de ser criados nesta inicialização.
+    void api.systemStatus(true).then((s) => {
       if (!alive) return;
       setOsTransparency(s.winTransparency !== false);
       setOsBackdropAvailable(s.backdropAvailable !== false);
@@ -707,7 +742,19 @@ export default function App() {
       setSaveDialogOpen(true);
       try {
         // Deixe o React desmontar players/GIFs antes de o Shell abrir o diálogo.
-        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        // O `requestAnimationFrame` do WebView2 não dispara com a janela oculta
+        // ou ocluída; o timeout garante que o fluxo nunca fique preso esperando um
+        // quadro que não vem.
+        await new Promise<void>((resolve) => {
+          let feito = false;
+          const fim = () => {
+            if (feito) return;
+            feito = true;
+            resolve();
+          };
+          window.requestAnimationFrame(fim);
+          window.setTimeout(fim, 80);
+        });
         const path = await api.saveEntryAs(selected.id, format);
         if (path) {
           report("ok", t("Saved to {name}", { name: path.split("\\").pop() ?? "" }));
@@ -1172,6 +1219,24 @@ export default function App() {
               run: () => void pasteSelectionAsFiles(),
             }]
           : []),
+        ...(selectedEntries.every(podeCopiarCaminho)
+          ? [{
+              id: "copy-paths-many",
+              label: t("Copy as Path"),
+              icon: <CopyIcon size={15} />,
+              run: async () => {
+                setPanelOpen(false);
+                await attempt(
+                  t("Copy as Path"),
+                  async () => {
+                    await api.copyPathsEntry(selection);
+                    await refresh();
+                  },
+                  t("Paths copied")
+                );
+              },
+            }]
+          : []),
         {
           id: "paste-many-plain",
           label: t("Paste as Plain Text"),
@@ -1378,9 +1443,9 @@ export default function App() {
         },
       });
     }
-    if (selected.kind === "image") {
+    if (podeCopiarCaminho(selected)) {
       list.push({
-        id: "copy-image-path",
+        id: "copy-path",
         label: t("Copy as Path"),
         icon: <CopyIcon size={15} />,
         run: async () => {
@@ -1388,13 +1453,15 @@ export default function App() {
           await attempt(
             t("Copy as Path"),
             async () => {
-              const path = await api.exportImagePath(selected.id);
-              await api.copyText(`"${path}"`);
+              await api.copyPathsEntry([selected.id]);
+              await refresh();
             },
-            t("Image path copied")
+            t("Path copied")
           );
         },
       });
+    }
+    if (selected.kind === "image") {
       list.push({
         id: "open-preview",
         label: t("Open Preview"),
@@ -1492,7 +1559,7 @@ export default function App() {
       });
     }
     return list;
-  }, [selected, paste, copy, copyLinkText, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit, attempt]);
+  }, [selected, paste, copy, copyLinkText, remove, flash, cfg, selection, selectedEntries, pinMany, pinOne, fmtOpen, pasteSelection, pasteSelectionAsFiles, saveAs, startRename, t, colorOpen, recentOpen, copyColor, startEdit, attempt, refresh]);
 
   useEffect(() => {
     const onKey = async (e: KeyboardEvent) => {
@@ -1652,14 +1719,23 @@ export default function App() {
         } else {
           void api.hideWindow();
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected && !typing) {
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selected) {
         if (selection.length > 1) {
           e.preventDefault();
           report("err", t("Copy one item at a time; use Paste for the selected items."));
           return;
         }
+        // Ctrl+C com o foco na busca (o estado normal ao abrir/reabrir) precisa
+        // copiar a entrada selecionada, não engolir o atalho por estar num
+        // input. Só respeita a cópia nativa quando existe texto selecionado.
+        const alvo = e.target as HTMLInputElement | HTMLTextAreaElement | null;
+        const selecaoNoCampo =
+          !!alvo &&
+          (alvo.tagName === "INPUT" || alvo.tagName === "TEXTAREA") &&
+          alvo.selectionStart !== null &&
+          alvo.selectionStart !== alvo.selectionEnd;
         const sel = window.getSelection()?.toString();
-        if (!sel) {
+        if (!sel && !selecaoNoCampo) {
           e.preventDefault();
           void copy(selected.id);
         }

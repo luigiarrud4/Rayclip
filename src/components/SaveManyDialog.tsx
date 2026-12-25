@@ -198,8 +198,18 @@ export function SaveManyDialog({
     const items: SaveItem[] = rows.map((r) => ({ id: r.entry.id, format: r.ext }));
     try {
       // Confirma que o poster animado e o zoom foram desmontados antes do
-      // seletor nativo de pasta aparecer.
-      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      // seletor nativo de pasta aparecer. Timeout de segurança porque o
+      // `requestAnimationFrame` do WebView2 não dispara com a janela oculta.
+      await new Promise<void>((resolve) => {
+        let feito = false;
+        const fim = () => {
+          if (feito) return;
+          feito = true;
+          resolve();
+        };
+        window.requestAnimationFrame(fim);
+        window.setTimeout(fim, 80);
+      });
       const written = await api.saveMany(items);
       if (!written) {
         onDone(t("Save cancelled"));
@@ -336,6 +346,7 @@ export function SaveManyDialog({
                       {/* Poster estático de 64 px; a imagem original/GIF só é
                           decodificada no Quick Look, quando pedida explicitamente. */}
                       <img
+                        key={previewEntry.id}
                         className="sm-preview-img"
                         src={mediaUrl("thumb", previewEntry.id, previewEntry.createdAt)}
                         alt=""
@@ -397,6 +408,7 @@ export function SaveManyDialog({
               {peekKind(previewEntry) === "image" ? (
                 <div className="sm-zoom-stage">
                   <ZoomableImage
+                    key={previewEntry.id}
                     src={mediaUrl("img", previewEntry.id, previewEntry.createdAt)}
                     t={t}
                   />

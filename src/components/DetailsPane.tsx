@@ -86,6 +86,20 @@ export function DetailsPane({
   // animação recomeça do quadro 0 — o “rebobinar” que o formato permite.
   const [gifKey, setGifKey] = useState(0);
   const coverVideoRef = useRef<HTMLVideoElement | null>(null);
+  const historyMediaRef = useRef<HTMLMediaElement | null>(null);
+  useEffect(() => {
+    const el = historyMediaRef.current;
+    if (!el) return;
+    // React pode repetir o efeito em StrictMode; restaura a fonte no setup.
+    if (!el.getAttribute("src") && entry) {
+      el.src = mediaUrl(entry.kind === "audio" ? "audio" : "video", entry.id, entry.createdAt);
+    }
+    return () => {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    };
+  }, [entry?.id, entry?.kind, entry?.createdAt, suspendMedia]);
   // Uma tentativa por entrada e por sessão: o Chromium escondido custa um
   // render, então nada de repetir a cada seleção. Só dispara com a entrada
   // **aberta** aqui no painel e sem capa — nunca em segundo plano.
@@ -118,6 +132,8 @@ export function DetailsPane({
   useEffect(() => {
     const el = coverVideoRef.current;
     if (!el || suspendMedia) return;
+    // React pode repetir setup/cleanup em desenvolvimento.
+    if (!el.getAttribute("src") && cover) el.src = cover;
     const timer = window.setTimeout(() => {
       if (el.readyState < 3) {
         el.autoplay = false;
@@ -130,6 +146,10 @@ export function DetailsPane({
     return () => {
       window.clearTimeout(timer);
       el.removeEventListener("playing", onPlaying);
+      // Libera o decoder e o buffer do WebView ao trocar de capa ou suspender.
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
     };
   }, [cover, entry?.id, suspendMedia]);
 
@@ -323,7 +343,10 @@ export function DetailsPane({
         >
           {/* Rolagem só dá zoom **depois** de clicar na imagem: antes disso o
               scroll continua rolando esta coluna normalmente. */}
+          {/* `key` por entrada: sem elemento novo, o WebView2 podia manter o
+              quadro da imagem anterior depois de trocar a seleção. */}
           <ZoomableImage
+            key={entry.id}
             src={mediaUrl("img", entry.id, entry.createdAt)}
             armed={zoomArmed}
             onArmedChange={onZoomArmedChange}
@@ -350,6 +373,7 @@ export function DetailsPane({
       {!suspendMedia && !temMidia && (entry.kind !== "image" || !entry.hasImage) && !color && !isText && entry.hasThumb && (
         <div className="preview">
           <img
+            key={entry.id}
             src={mediaUrl("thumb", entry.id, entry.createdAt)}
             alt=""
             draggable={false}
@@ -362,6 +386,7 @@ export function DetailsPane({
           {entry.kind === "video" ? (
             <video
               key={entry.id}
+              ref={(el) => { historyMediaRef.current = el; }}
               className="media-player"
               // `preload="metadata"`: mostra a primeira imagem e a duração sem
               // baixar o arquivo inteiro. `muted` porque abrir uma entrada não
@@ -379,6 +404,7 @@ export function DetailsPane({
           ) : (
             <audio
               key={entry.id}
+              ref={(el) => { historyMediaRef.current = el; }}
               className="media-player audio"
               preload="metadata"
               controls
