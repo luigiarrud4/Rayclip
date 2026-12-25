@@ -1774,6 +1774,15 @@ html[data-theme="rose"] {
 .yt-input { box-sizing: border-box; width: 100%; min-height: 36px; border: 1px solid var(--fg-12); border-radius: 7px; padding: 0 10px; outline: none; background: var(--fg-6); color: var(--fg); font: inherit; font-size: 12px; }
 .yt-input:focus { border-color: var(--accent); }
 .yt-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cut-timeline { position: relative; height: 30px; margin: 8px 10px; }
+.cut-track { position: absolute; top: 10px; left: 0; right: 0; height: 10px; border-radius: 4px; background: linear-gradient(to right, #6668 0%, #6668 var(--cut-start), #65b9ff var(--cut-start), #65b9ff var(--cut-end), #6668 var(--cut-end), #6668 100%); }
+.cut-timeline input { position: absolute; inset: 0; width: 100%; margin: 0; appearance: none; background: transparent; pointer-events: none; }
+.cut-timeline input::-webkit-slider-thumb { appearance: none; width: 12px; height: 28px; border: 2px solid #183c5b; border-radius: 4px; background: #65b9ff; cursor: ew-resize; pointer-events: auto; }
+.cut-timeline input:focus-visible { outline: 1px solid #65b9ff; }
+.cut-player-controls { display: flex; align-items: center; gap: 8px; }
+.cut-player-controls .cut-scrub { flex: 1; min-width: 35px; }
+.cut-player-controls .cut-volume { width: 76px; }
+.cut-time { font-variant-numeric: tabular-nums; font-size: 12px; }
 .yt-field { min-width: 0; }
 .yt-field .dropdown-btn { height: 36px; padding: 0 10px; border: 1px solid var(--fg-12); border-radius: 7px; box-shadow: none; background: var(--fg-6); color: var(--fg); font-size: 12px; }
 .yt-field .dropdown-btn:focus-visible, .yt-field .dropdown-btn[data-open="true"] { border-color: var(--accent); outline: none; }

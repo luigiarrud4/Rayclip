@@ -11,6 +11,7 @@ import { ImageViewer } from "./components/ImageViewer";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { EditContentDialog } from "./components/EditContentDialog";
 import { YoutubeDownloadDialog } from "./components/YoutubeDownloadDialog";
+import { CutVideoDialog } from "./components/VideoSection";
 import * as api from "./api";
 import { groupEntries, matchedOnlyInOcr, mediaUrl, youtubeEmbed, youtubeId } from "./lib/format";
 import { DEFAULT_IN_APP_KEYS } from "./lib/types";
@@ -175,6 +176,7 @@ export default function App() {
   // atrás do seletor de arquivos.
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [youtubeDownloadOpen, setYoutubeDownloadOpen] = useState(false);
+  const [cutVideoId, setCutVideoId] = useState<string | null>(null);
   // Visualizador grande da imagem selecionada (Espaço / clique na prévia).
   const [viewerEntry, setViewerEntry] = useState<Entry | null>(null);
   // "Armado" = o scroll sobre a prévia dá zoom (só depois de clicar na imagem).
@@ -1285,6 +1287,12 @@ export default function App() {
     }
 
     const list: Action[] = [
+      ...(selected.kind === "video" || selected.paths.some(p => /\.(mp4|mkv|webm|mov|avi|m4v)$/i.test(p)) ? [{
+        id: "cut-video",
+        label: t("Cut video…"),
+        icon: <FileIcon size={15} />,
+        run: () => { setPanelOpen(false); setCutVideoId(selected.id); },
+      }] : []),
       {
         id: "paste",
         label: t("Paste"),
@@ -1895,6 +1903,10 @@ export default function App() {
           onDone={(msg, kind) => report(kind ?? "ok", msg)}
           t={t}
         />
+      )}
+      {cutVideoId && !settingsOpen && (
+        <CutVideoDialog id={cutVideoId} t={t} onClose={() => setCutVideoId(null)}
+          onDone={(msg, kind) => report(kind, msg)} />
       )}
       {viewerEntry && (
         <ImageViewer

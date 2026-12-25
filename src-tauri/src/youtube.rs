@@ -711,7 +711,7 @@ fn find_winget_package_exe(package_id: &str, exe_name: &str) -> Option<PathBuf> 
     None
 }
 
-fn find_tool(app: &AppHandle, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_tool(app: &AppHandle, name: &str) -> Option<PathBuf> {
     if let Some(path) = find_exe(name) {
         return Some(path);
     }
@@ -1210,6 +1210,7 @@ pub fn download(
     quality: String,
     folder: String,
     conflict: String,
+    section: Option<(u64, u64)>,
 ) -> Result<String, String> {
     let _download_guard = DOWNLOAD_LOCK
         .try_lock()
@@ -1255,6 +1256,14 @@ pub fn download(
             .map(|p| p.join("ffmpeg.exe"))
             .filter(|p| p.is_file())
     });
+    if let Some((start, end)) = section {
+        if start >= end || end > 86_400_000 {
+            return Err("Invalid video section.".into());
+        }
+        if ffmpeg.is_none() {
+            return Err("FFmpeg is required to download a section.".into());
+        }
+    }
     if mode == "audio" && ffmpeg.is_none() {
         return Err(
             "FFmpeg is required to convert audio to MP3. Install FFmpeg and add it to PATH.".into(),
@@ -1343,6 +1352,12 @@ pub fn download(
         .arg("--print").arg("before_dl:STATUS|downloading")
         .arg("--print").arg("after_move:filepath")
         .arg("--no-warnings");
+
+    if let Some((start, end)) = section {
+        let timestamp = |ms: u64| format!("{}.{:03}", ms / 1000, ms % 1000);
+        cmd.arg("--download-sections")
+            .arg(format!("*{}-{}", timestamp(start), timestamp(end)));
+    }
 
     if let Some(ref ffmpeg) = ffmpeg {
         if let Some(parent) = ffmpeg.parent() {

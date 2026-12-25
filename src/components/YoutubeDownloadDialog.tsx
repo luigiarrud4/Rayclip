@@ -5,6 +5,7 @@ import type { T } from "../lib/i18n";
 import { FileIcon } from "../lib/icons";
 import { Dropdown } from "./Dropdown";
 import { mergeYoutubeProgress } from "../lib/youtube-progress";
+import { SectionFields, sectionMs } from "./VideoSection";
 
 const SUPPORTED_DOMAINS = [
   "youtube.com",
@@ -37,6 +38,7 @@ function isSupportedMediaUrl(raw: string): boolean {
     return false;
   }
 }
+
 
 function formatSizeSuffix(info?: api.YoutubeFormatSize | null): string {
   if (!info || !Number.isFinite(info.bytes) || info.bytes <= 0) return "";
@@ -76,6 +78,10 @@ export function YoutubeDownloadDialog({
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflictPath, setConflictPath] = useState<string | null>(null);
+  const [partial, setPartial] = useState(false);
+  const [startTime, setStartTime] = useState("0.000");
+  const [endTime, setEndTime] = useState("");
+  const section = partial ? sectionMs(startTime, endTime) : null;
 
   useEffect(() => {
     if (!busy) { setPhaseTick(0); return; }
@@ -171,7 +177,7 @@ export function YoutubeDownloadDialog({
     setError(null);
     setProgress({ percent: null, downloaded: 0, total: 0, speed: "", eta: "", state: "starting" });
     try {
-      const path = await api.youtubeDownload(url.trim(), mode, quality, folder, conflict);
+      const path = await api.youtubeDownload(url.trim(), mode, quality, folder, conflict, section);
       onDone(t("Media download finished: {path}", { path }), "ok");
       onClose();
     } catch (e) {
@@ -219,7 +225,7 @@ export function YoutubeDownloadDialog({
           ? t("Waiting for download data…")
           : ""
     : "";
-  const needsFfmpeg = mode === "audio" || quality === "best";
+  const needsFfmpeg = mode === "audio" || quality === "best" || partial;
   const missingRequiredTools = !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg);
   const preparationMessages = [
     t("Connecting to the site…"),
@@ -300,6 +306,9 @@ export function YoutubeDownloadDialog({
           </div>}
         </div>
 
+        <label className="yt-label"><input type="checkbox" checked={partial} disabled={busy} onChange={e => setPartial(e.target.checked)} /> {t("Download only a section")}</label>
+        {partial && <SectionFields start={startTime} end={endTime} setStart={setStartTime} setEnd={setEndTime} t={t} disabled={busy} />}
+        {partial && !section && endTime && <div className="yt-error">{t("Enter a valid start and end time.")}</div>}
         <div className="yt-folder-row">
           <div className="yt-folder" title={folder || t("No folder selected")}>{folder || t("Choose where to save")}</div>
           <button type="button" className="btn" onClick={() => void chooseFolder()} disabled={busy || installing}>{t("Browse…")}</button>
@@ -340,7 +349,7 @@ export function YoutubeDownloadDialog({
         <div className="yt-note">{t("Only download media you have permission to save. Site restrictions and access requirements still apply.")}</div>
         <div className="yt-foot">
             <button type="button" className="btn" onClick={() => busy ? void cancelDownload() : !installing && onClose()} disabled={cancelling || installing}>{installing ? t("Installing dependencies…") : busy ? (cancelling ? t("Cancelling…") : t("Cancel download")) : t("Cancel")}</button>
-          <button type="button" className="btn primary" onClick={() => void start()} disabled={busy || installing || !!conflictPath || !url.trim() || !folder || !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg)}>{busy ? t("Downloading…") : t("Download")}</button>
+          <button type="button" className="btn primary" onClick={() => void start()} disabled={busy || installing || (partial && !section) || !!conflictPath || !url.trim() || !folder || !tools?.ytDlp || !tools?.deno || (needsFfmpeg && !tools?.ffmpeg)}>{busy ? t("Downloading…") : t("Download")}</button>
         </div>
       </div>
     </div>

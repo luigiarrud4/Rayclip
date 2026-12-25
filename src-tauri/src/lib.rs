@@ -4592,10 +4592,50 @@ async fn youtube_download(
     quality: String,
     folder: String,
     conflict: String,
+    section: Option<(u64, u64)>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || youtube::download(app, url, mode, quality, folder, conflict))
+    tauri::async_runtime::spawn_blocking(move || youtube::download(app, url, mode, quality, folder, conflict, section))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cut_video(app: AppHandle, id: String, start: u64, end: u64) -> Result<Option<String>, String> {
+    if start >= end || end > 86_400_000 {
+        return Err("Invalid video section.".into());
+    }
+    let paths = {
+        let state = app.state::<AppState>();
+        caminhos_das_entradas(state.inner(), vec![id]).await?
+    };
+    if paths.len() != 1 { return Err("Select one video file.".into()); }
+    let source = std::path::PathBuf::from(&paths[0]);
+    if !source.is_file() { return Err("Video file not found.".into()); }
+    let ffmpeg = youtube::find_tool(&app, "ffmpeg.exe").ok_or("FFmpeg is required.")?;
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Video");
+    let name = format!("{stem} - cut.mp4");
+    let guard = DialogGuard::new(app.clone());
+    let dest = dialog_in_helper(vec!["--rayclip-dialog-save".into(), name, "mp4".into(), "Save video cut".into()]).await?;
+    drop(guard);
+    let Some(dest) = dest else { return Ok(None); };
+    let output = std::path::PathBuf::from(&dest);
+    if output.exists() && std::fs::canonicalize(&output).ok() == std::fs::canonicalize(&source).ok() {
+        return Err("Choose a different file from the original.".into());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new(ffmpeg);
+        #[cfg(windows)]
+        { use std::os::windows::process::CommandExt; cmd.creation_flags(0x08000000); }
+        let seconds = |ms: u64| format!("{}.{:03}", ms / 1000, ms % 1000);
+        let result = cmd.arg("-nostdin").arg("-y").arg("-ss").arg(seconds(start))
+            .arg("-i").arg(&source).arg("-t").arg(seconds(end-start))
+            .args(["-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-movflags", "+faststart"])
+            .arg(&output).output().map_err(|e| e.to_string())?;
+        if !result.status.success() { return Err(String::from_utf8_lossy(&result.stderr).chars().rev().take(1200).collect::<String>().chars().rev().collect::<String>()); }
+        Ok(())
+    }).await.map_err(|e| e.to_string())?;
+    result?;
+    Ok(Some(dest))
 }
 
 #[tauri::command]
@@ -6143,6 +6183,7 @@ pub fn run() {
             youtube_install_tools,
             youtube_pick_folder,
             youtube_download,
+            cut_video,
             youtube_cancel_download,
             youtube_probe_sizes,
             youtube_cancel_probe,

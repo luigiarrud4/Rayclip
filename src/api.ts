@@ -90,8 +90,10 @@ export const youtubePickFolder = () => invoke<string | null>("youtube_pick_folde
 export const youtubeProbeSizes = (url: string) =>
   invoke<YoutubeMediaSizes | null>("youtube_probe_sizes", { url });
 export const youtubeCancelProbe = () => invoke<void>("youtube_cancel_probe");
-export const youtubeDownload = (url: string, mode: string, quality: string, folder: string, conflict = "ask") =>
-  invoke<string>("youtube_download", { url, mode, quality, folder, conflict });
+export const youtubeDownload = (url: string, mode: string, quality: string, folder: string, conflict = "ask", section: [number, number] | null = null) =>
+  invoke<string>("youtube_download", { url, mode, quality, folder, conflict, section });
+export const cutVideo = (id: string, start: number, end: number) =>
+  invoke<string | null>("cut_video", { id, start, end });
 export const youtubeCancelDownload = () => invoke<boolean>("youtube_cancel_download");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) =>
